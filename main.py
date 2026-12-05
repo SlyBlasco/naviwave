@@ -13,22 +13,28 @@ if sys.platform == 'win32':
 
 import numpy as np
 from scipy import signal
-from rtlsdr import RtlSdr, RtlSdrTcpClient
+from rtlsdr import RtlSdr
+from rtlsdr.librtlsdr import librtlsdr
 import sounddevice as sd
 import soundfile as sf
 import threading
 import queue
 import time
-import socket
-import struct
 from datetime import datetime
 from pyais import decode
 from pyais.util import SixBitNibleEncoder
 from db_manager import GestorBaseDatos
 
+try:
+    from websockets.sync.client import connect as websocket_connect
+except ImportError:          # sin el paquete el radio funciona igual, solo sin audio en vivo
+    websocket_connect = None
+
 # --- PARÁMETROS ---
 FRECUENCIA_CENTRAL  = 156_800_000
-FRECUENCIA_AIS      = 162_025_000
+FRECUENCIA_AIS_A    = 161_975_000   # canal AIS 1 (A)
+FRECUENCIA_AIS_B    = 162_025_000   # canal AIS 2 (B)
+FRECUENCIA_AIS_CENTRO = (FRECUENCIA_AIS_A + FRECUENCIA_AIS_B) // 2   # 162.000 MHz: se escuchan A y B a la vez
 SAMPLE_RATE         = 256_000
 GANANCIA            = 12
 AUDIO_RATE          = 48_000
@@ -39,77 +45,180 @@ SEGUNDOS_POR_BLOQUE        = BLOQUE_MUESTRAS / SAMPLE_RATE  # 0.064 s
 SEGUNDOS_SILENCIO_PARA_AIS = 11.2   # sin senal en voz durante este tiempo -> salta a escuchar barcos
 SEGUNDOS_EN_AIS            = 3.2    # tiempo escuchando barcos antes de volver a voz
 
-# PARAMETROS TCP
-RTL_TCP_HOST        = '192.168.1.72'
-RTL_TCP_PORT        = 1234
+# Indice del RTL-SDR USB conectado a esta maquina (0 = el primero que se encuentre)
+RTL_DEVICE_INDEX    = 0
+
+# Audio en vivo: el backend corre en esta misma computadora (la puerta del emisor solo acepta
+# conexiones locales). Se puede cambiar el puerto con la variable de entorno NAVIWAVE_BACKEND.
+URL_EMISOR_AUDIO    = f"ws://{os.environ.get('NAVIWAVE_BACKEND', '127.0.0.1:8080')}/ws/audio-vivo/emisor"
 
 # Tasa interna para AIS: 8 muestras exactas por bit a 9600 baud
-# resample_poly(x, 3, 10): 256000 * 3/10 = 76800
+# 256000 * 3/10 = 76800 (resampler racional dentro de ProcesadorAIS)
 AIS_FS  = 76_800
 AIS_SPS = 8          # muestras por símbolo = 76800/9600
 
-class ClienteRtlTcpPuro:
-    """Cliente ultra rápido de Sockets para el rtl_tcp"""
-    def __init__(self, host, port=1234):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((host, port))
-        
-        # Leer el header de bienvenida de rtl_tcp (12 bytes 'RTL0')
-        header = self.sock.recv(12)
-        if not header.startswith(b'RTL0'):
-            raise ValueError("No se detectó un servidor rtl_tcp válido")
+def buscar_dispositivos_rtl():
+    """Devuelve una lista de (indice, nombre, serial) de los RTL-SDR conectados por USB."""
+    dispositivos = []
+    total = librtlsdr.rtlsdr_get_device_count()
+    try:
+        seriales = RtlSdr.get_device_serial_addresses()
+    except Exception:
+        seriales = []
+    for i in range(total):
+        nombre = librtlsdr.rtlsdr_get_device_name(i)
+        if isinstance(nombre, bytes):
+            nombre = nombre.decode(errors='replace')
+        serial = seriales[i] if i < len(seriales) else '?'
+        dispositivos.append((i, nombre, serial))
+    return dispositivos
 
-    def _enviar_comando(self, cmd, arg):
-        # Envía el comando en formato binario (Big-Endian)
-        self.sock.sendall(struct.pack('>BI', cmd, int(arg)))
 
-    @property
-    def center_freq(self): return 0
-    @center_freq.setter
-    def center_freq(self, freq):
-        self._enviar_comando(0x01, int(freq))
+def configurar_ganancia(sdr, valor):
+    """Aplica ganancia manual (voz) o automatica + AGC del RTL2832U (AIS)."""
+    if valor == 'auto':
+        sdr.gain = 'auto'          # ganancia del sintonizador en automatico
+        sdr.set_agc_mode(True)     # AGC interno encendido, maximiza la captura AIS
+    else:
+        sdr.set_agc_mode(False)    # AGC apagado, vital para que la voz no se sature
+        sdr.gain = valor           # ganancia manual (dB)
 
-    @property
-    def sample_rate(self): return 0
-    @sample_rate.setter
-    def sample_rate(self, rate):
-        self._enviar_comando(0x02, int(rate))
 
-    @property
-    def gain(self): return 0
-    @gain.setter
-    def gain(self, gain_val):
-        if gain_val == 'auto':
-            # 0x03 = Modo de Ganancia del Sintonizador (0 = Auto)
-            self._enviar_comando(0x03, 0) 
-            # 0x08 = AGC Interno del chip RTL2832U (1 = Encendido, maximiza la captura AIS)
-            self._enviar_comando(0x08, 1) 
-        else:
-            # 0x03 = Modo de Ganancia del Sintonizador (1 = Manual)
-            self._enviar_comando(0x03, 1) 
-            # 0x08 = AGC Interno (0 = Apagado, vital para que la Voz no se sature)
-            self._enviar_comando(0x08, 0) 
-            # 0x04 = Establecer Ganancia (rtl_tcp espera el valor en décimas de dB, ej: 15.0 -> 150)
-            self._enviar_comando(0x04, int(gain_val * 10))
+def abrir_sdr():
+    """Busca el RTL-SDR conectado a esta maquina, lo abre y lo configura."""
+    dispositivos = buscar_dispositivos_rtl()
+    if not dispositivos:
+        raise RuntimeError("No se encontro ningun RTL-SDR conectado por USB")
+    for i, nombre, serial in dispositivos:
+        print(f"[RTL] Dispositivo {i}: {nombre} (serial {serial})")
+    if RTL_DEVICE_INDEX >= len(dispositivos):
+        raise RuntimeError(f"RTL_DEVICE_INDEX={RTL_DEVICE_INDEX} fuera de rango ({len(dispositivos)} encontrados)")
 
-    def read_samples(self, num_samples):
-        # Leer bytes binarios puros (ultra rápido)
-        bytes_esperados = num_samples * 2
-        data = bytearray()
-        
-        while len(data) < bytes_esperados:
-            chunk = self.sock.recv(bytes_esperados - len(data))
-            if not chunk:
-                raise ConnectionError("El servidor cerró la conexión")
-            data.extend(chunk)
-            
-        # Transformación matemática a complejos
-        iq = np.frombuffer(data, dtype=np.uint8).astype(np.float32)
-        iq = (iq - 127.5) / 128.0
-        return iq[0::2] + 1j * iq[1::2]
+    sdr = RtlSdr(device_index=RTL_DEVICE_INDEX)
+    sdr.sample_rate = SAMPLE_RATE
+    sdr.center_freq = FRECUENCIA_CENTRAL
+    configurar_ganancia(sdr, GANANCIA)
+    print(f"[RTL] Usando dispositivo {RTL_DEVICE_INDEX}: {dispositivos[RTL_DEVICE_INDEX][1]}")
+    return sdr
 
-    def close(self):
-        self.sock.close()
+def _valor(barco, campo, no_disponible=None, minimo=None, maximo=None):
+    """Lee un campo del mensaje AIS; devuelve None si falta o trae el codigo de 'no disponible'."""
+    valor = getattr(barco, campo, None)
+    if valor is None:
+        return None
+    try:
+        valor = float(valor)
+    except (TypeError, ValueError):
+        return None
+    if no_disponible is not None and valor >= no_disponible:
+        return None
+    if (minimo is not None and valor < minimo) or (maximo is not None and valor > maximo):
+        return None
+    return valor
+
+
+def extraer_datos_barco(barco) -> dict:
+    """
+    Saca de un mensaje AIS decodificado los datos que se guardan, ya limpios.
+    AIS usa valores especiales para 'no disponible' (lat 91, lon 181, velocidad 102.3,
+    rumbo 360, proa 511); esos se convierten en None para no guardarlos como reales.
+    """
+    lat = _valor(barco, 'lat', minimo=-90, maximo=90)
+    lon = _valor(barco, 'lon', minimo=-180, maximo=180)
+    # Sin GPS algunos equipos mandan 0,0 (un punto en el Atlantico frente a Africa)
+    if lat is None or lon is None or (lat == 0 and lon == 0):
+        lat = lon = None
+
+    heading = _valor(barco, 'heading', no_disponible=360)   # 511 = no disponible
+    nombre = getattr(barco, 'shipname', None)
+    nombre = nombre.strip() if isinstance(nombre, str) and nombre.strip() else None
+    tipo_barco = _valor(barco, 'ship_type', minimo=1, maximo=99)   # 0 = no disponible
+
+    return {
+        "tipo": getattr(barco, 'msg_type', None),      # tipo de MENSAJE AIS (1, 5, 18, ...)
+        "mmsi": getattr(barco, 'mmsi', None),
+        "nombre": nombre,
+        "lat": lat,
+        "lon": lon,
+        "velocidad": _valor(barco, 'speed', no_disponible=102.3),   # nudos
+        "rumbo": _valor(barco, 'course', no_disponible=360),        # grados
+        "heading": int(heading) if heading is not None else None,
+        "tipo_barco": int(tipo_barco) if tipo_barco is not None else None,
+    }
+
+
+class EmisorAudioVivo:
+    """
+    Manda al backend el audio que se esta escuchando, para el boton "Escuchar en vivo" de la pantalla.
+
+    Formato (el que espera AudioVivoHub del backend): PCM 16 bits con signo, mono, 48 kHz,
+    little-endian, un mensaje binario por bloque de 64 ms (3072 muestras).
+
+    Corre en su propio hilo: si el backend no esta prendido o se cae, el radio sigue funcionando
+    igual, el audio de ese momento se descarta y se reintenta la conexion cada pocos segundos.
+    """
+
+    _REINTENTO_SEGUNDOS = 3
+
+    def __init__(self, url):
+        self.url = url
+        self.cola = queue.Queue(maxsize=32)   # ~2 s; si se llena se descarta audio, nunca se atrasa
+        self.conectado = False
+        self._activo = websocket_connect is not None
+        if not self._activo:
+            print("[VIVO] Falta el paquete 'websockets': el audio en vivo queda desactivado.")
+            return
+        self.hilo = threading.Thread(target=self._trabajador, name="emisor-audio-vivo", daemon=True)
+        self.hilo.start()
+
+    def enviar(self, audio):
+        """Recibe el audio en float (-1..1) tal como se reproduce. Nunca bloquea."""
+        if not self._activo or not self.conectado:
+            return
+        pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype('<i2').tobytes()
+        try:
+            self.cola.put_nowait(pcm)
+        except queue.Full:
+            pass
+
+    def cerrar(self):
+        self._activo = False
+        try:
+            self.cola.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _trabajador(self):
+        avisado = False
+        while self._activo:
+            try:
+                with websocket_connect(self.url, open_timeout=3, close_timeout=1) as ws:
+                    self.conectado = True
+                    avisado = False
+                    print(f"\n[VIVO] Conectado al backend: {self.url}")
+                    while self._activo:
+                        pcm = self.cola.get()
+                        if pcm is None:
+                            break
+                        ws.send(pcm)
+            except Exception as e:
+                if not avisado:
+                    print(f"\n[VIVO] Sin conexion al backend ({type(e).__name__}); se reintenta cada "
+                          f"{self._REINTENTO_SEGUNDOS} s sin detener el radio.")
+                    avisado = True
+            finally:
+                if self.conectado:
+                    print("\n[VIVO] Desconectado del backend")
+                self.conectado = False
+                # Lo que quedo en la cola ya es viejo
+                while not self.cola.empty():
+                    try:
+                        self.cola.get_nowait()
+                    except queue.Empty:
+                        break
+            if self._activo:
+                time.sleep(self._REINTENTO_SEGUNDOS)
+
 
 class GrabadorFondo:
     def __init__(self, sample_rate):
@@ -206,6 +315,15 @@ class ProcesadorNaviWave:
 
 
 class ProcesadorAIS:
+    """
+    Demodulador AIS (GMSK 9600 baud) para UN canal ya centrado en 0 Hz.
+
+    Recuperacion de reloj por banco de fases: a 76.8 kHz hay exactamente
+    8 muestras por bit, asi que se decodifican las 8 fases de muestreo en
+    paralelo y el CRC de HDLC decide cual trama es valida. Esto engancha
+    cada rafaga desde su primer bit (un lazo de reloj lento no alcanza a
+    engancharse dentro de una rafaga de 26 ms).
+    """
 
     # Factor de resample: 256000 * 3/10 = 76800
     _UP   = 3
@@ -218,9 +336,31 @@ class ProcesadorAIS:
     _FIR_TAPS = 64
     _FIR_FC   = 12500.0  # Hz  — ancho de canal AIS (ITU-R M.1084)
 
-    def __init__(self, sr: int, audio_sr: int):
+    _BANDERA    = b'\x00\x01\x01\x01\x01\x01\x01\x00'   # 0x7E en bits
+    _ABORTO     = b'\x01' * 7                           # 7 unos: trama abortada
+    _MIN_BITS   = 40 + 16          # minimo con FCS
+    _MAX_CRUDO  = 1024 + 1024 // 5 # maximo con bit-stuffing
+    _BLOQUES_DEDUP = 4             # una trama la ven varias fases a la vez
+    _TAU_DC_RAPIDO_BITS = 24       # constante de tiempo del pasa-altas rapido
+
+    # Longitud en bits de cada tipo de mensaje AIS, ITU-R M.1371-5:
+    # (min, max) si es variable, {a, b} si solo admite esos valores exactos
+    _LONGITUD_POR_TIPO = {
+        1: (168, 168), 2: (168, 168), 3: (168, 168), 4: (168, 168),
+        5: (424, 424), 6: (88, 1008), 7: (72, 168), 8: (56, 1008),
+        9: (168, 168), 10: (72, 72), 11: (168, 168), 12: (72, 1008),
+        13: (72, 168), 14: (40, 1008), 15: (88, 160), 16: {96, 144},
+        17: (80, 816), 18: (168, 168), 19: (312, 312), 20: (72, 160),
+        21: (272, 360), 22: (168, 168), 23: (160, 160), 24: {160, 168},
+        25: (40, 168), 26: (60, 1064), 27: (96, 96),
+    }
+    _MIN_MUESTRAS_AFC = 3000       # ~12 ms de rafaga para medir el offset
+    _MAX_AFC = 2 * np.pi * 6000 / 256_000   # ignora mediciones de mas de 6 kHz
+
+    def __init__(self, sr: int, audio_sr: int, canal: str = 'B'):
         self.sr       = sr          # 256 000
         self.audio_sr = audio_sr    # no se usa en AIS; guardado por consistencia
+        self.canal    = canal       # 'A' o 'B', se escribe en la trama NMEA
 
         # Filtro FIR pasabajas IQ (pre-discriminador, fs=256 kHz)
         self._b_fir = signal.firwin(
@@ -230,7 +370,7 @@ class ProcesadorAIS:
             fs=sr,
             window='hamming',
         )
-        self._zi_fir = signal.lfilter_zi(self._b_fir, [1.0])
+        self._zi_fir = np.zeros(len(self._b_fir) - 1)
 
         # Filtro FIR pasabajas post-discriminador (fs=76 800 Hz)
         self._b_lpf = signal.firwin(
@@ -240,178 +380,178 @@ class ProcesadorAIS:
             fs=AIS_FS,
             window='hamming',
         )
-        self._zi_lpf = signal.lfilter_zi(self._b_lpf, [1.0])
+        self._zi_lpf = np.zeros(len(self._b_lpf) - 1)
         t_match  = np.arange(-(self._NTAPS_MATCH // 2), self._NTAPS_MATCH // 2 + 1)
         sigma    = np.sqrt(np.log(2)) / (2 * np.pi * self._BT / AIS_SPS)
         h_gauss  = np.exp(-t_match**2 / (2 * sigma**2))
         h_gauss /= h_gauss.sum()
         self._b_match = h_gauss.astype(np.float32)
-        self._zi_match = signal.lfilter_zi(self._b_match, [1.0])
+        self._zi_match = np.zeros(len(self._b_match) - 1)
 
-        # Estado Gardner TED
-        # mu    : fracción de muestra (corrección acumulada, |mu| < 0.5)
-        # x_prev: muestra del símbolo anterior (para e[k])
-        # _gardner_gain: ganancia del lazo (0.01 es conservador y estable)
-        self._mu         = 0.0
-        self._x_prev_sym = 0.0
-        self._gardner_gain = 0.01
+        # Quita el offset DC del discriminador (error de frecuencia del dongle).
+        # Dos caminos en paralelo, cada uno con su propio banco de 8 fases:
+        #   - AFC: resta el offset medido en rafagas anteriores (fijo, sin
+        #     transitorio al empezar la rafaga). Ideal una vez convergido.
+        #   - rapido (24 bits): filtro pasa-altas; rescata tramas mientras el
+        #     AFC converge o si el error cambia con la temperatura.
+        # El CRC descarta lo que salga mal; los duplicados se filtran abajo.
+        a_dc = 1.0 / (self._TAU_DC_RAPIDO_BITS * AIS_SPS)
+        self._dc = [None, ([a_dc], [1.0, -(1.0 - a_dc)])]
+        self._zi_dc = [None, np.zeros(1)]
 
-        # Estado NRZI
-        self._ultimo_nivel = 0   # nivel físico del símbolo anterior
+        # Resampler racional 256k -> 76.8k con estado (x3, FIR, /10).
+        # Resamplear cada bloque por separado deja un corte cada 64 ms que
+        # puede romper una trama que cruce el borde del bloque.
+        self._b_rs = signal.firwin(96, 10000.0, fs=sr * self._UP) * self._UP
+        self._zi_rs = np.zeros(len(self._b_rs) - 1)
+        self._fase_rs = 0
 
-        # Buffer de bits continuo (HDLC)
-        self._bit_buffer: list[int] = []
+        # Ultima muestra IQ del bloque anterior (discriminador continuo)
+        self._ultima_iq = None
 
-        # Cola de muestras sobrantes entre bloques
-        self._muestra_buffer = np.zeros(0, dtype=np.float32)
+        # AFC: offset de frecuencia del dongle (rad/muestra a 256 kHz), medido
+        # solo durante rafagas y recordado entre ellas.
+        self._afc = 0.0
+        self._b_env = np.ones(256) / 256      # envolvente de potencia (~1 ms)
+        self._zi_env = np.zeros(255)
+
+        caminos = len(self._dc)
+        # Muestras sobrantes (< 8) para conservar la alineacion de fase entre bloques
+        self._resto = [np.zeros(0, dtype=np.float32) for _ in range(caminos)]
+
+        # Estado por fase y camino: nivel fisico anterior (NRZI) y bits pendientes
+        self._nivel_prev = [np.zeros(AIS_SPS, dtype=np.uint8) for _ in range(caminos)]
+        self._bits = [b''] * (AIS_SPS * caminos)
+
+        self._bloque = 0
+        self._recientes: dict[bytes, int] = {}
 
     def procesar(self, muestras: np.ndarray) -> list[bytes]:
         """
-        Procesa un bloque de muestras IQ crudas.
+        Procesa un bloque de muestras IQ (canal centrado en 0 Hz).
         Devuelve una lista (posiblemente vacía) de tramas NMEA en bytes.
         """
+        self._bloque += 1
 
-        # 1. Eliminar offset DC
-        muestras = muestras - np.mean(muestras)
-
-        # 2. Filtro FIR pasabajas IQ (pre-discriminador, ±12.5 kHz canal AIS)
+        # 1. Filtro FIR pasabajas IQ (pre-discriminador, ±12.5 kHz canal AIS)
         muestras, self._zi_fir = signal.lfilter(
             self._b_fir, [1.0], muestras, zi=self._zi_fir
         )
 
-        # 3. Discriminador FM diferencial
-        #    freq_inst[n] = angle( x[n] * conj(x[n-1]) )
-        freq_inst = np.angle(muestras[1:] * np.conj(muestras[:-1])).astype(np.float32)
+        # 2. Discriminador FM diferencial (incluye la muestra del bloque anterior)
+        if self._ultima_iq is None:
+            self._ultima_iq = muestras[:1]
+        cont = np.concatenate([self._ultima_iq, muestras])
+        self._ultima_iq = muestras[-1:]
+        freq_inst = np.angle(cont[1:] * np.conj(cont[:-1])).astype(np.float32)
 
-        # 4. Resample a AIS_FS (76 800 Hz) — factor 3/10
-        freq_76k = signal.resample_poly(freq_inst, self._UP, self._DOWN).astype(np.float32)
+        # 2b. AFC: donde hay rafaga (potencia muy por encima del ruido del bloque)
+        #     el promedio del discriminador es el error de frecuencia del dongle.
+        #     Solo se aplica si en este bloque sale una trama valida, para que
+        #     interferencias que no son AIS no desvien la correccion.
+        env, self._zi_env = signal.lfilter(self._b_env, [1.0], np.abs(muestras) ** 2, zi=self._zi_env)
+        en_rafaga = env > 4 * np.median(env)
+        medido = None
+        if np.count_nonzero(en_rafaga) > self._MIN_MUESTRAS_AFC:
+            medido = float(np.mean(freq_inst[en_rafaga]))
+            if abs(medido) >= self._MAX_AFC:
+                medido = None
 
-        # 5. Filtro pasabajas post-discriminador (0–6 kHz, rechaza ruido)
-        freq_76k, self._zi_lpf = signal.lfilter(
-            self._b_lpf, [1.0], freq_76k, zi=self._zi_lpf
-        )
+        # 3. Resample a AIS_FS (76 800 Hz) — factor 3/10, continuo entre bloques
+        subido = np.zeros(len(freq_inst) * self._UP, dtype=np.float64)
+        subido[::self._UP] = freq_inst
+        filtrado, self._zi_rs = signal.lfilter(self._b_rs, [1.0], subido, zi=self._zi_rs)
+        freq_76k = filtrado[self._fase_rs::self._DOWN]
+        self._fase_rs = (self._fase_rs - len(subido)) % self._DOWN
 
-        # 6. Filtro matchado gaussiano (estado continuo entre bloques)
-        freq_76k, self._zi_match = signal.lfilter(
-            self._b_match, [1.0], freq_76k, zi=self._zi_match
-        )
+        # 4. Pasabajas post-discriminador (0–6 kHz) y filtro matchado gaussiano
+        freq_76k, self._zi_lpf = signal.lfilter(self._b_lpf, [1.0], freq_76k, zi=self._zi_lpf)
+        freq_76k, self._zi_match = signal.lfilter(self._b_match, [1.0], freq_76k, zi=self._zi_match)
 
-        # 7. Concatenar sobrante del bloque anterior
-        muestras_proc = np.concatenate([self._muestra_buffer, freq_76k])
-
-        # 8. Gardner TED + decisión de bit + NRZI decode
-        bits_nuevos = self._gardner_decode(muestras_proc)
-
-        # 9. Actualizar buffer HDLC y extraer mensajes
-        self._bit_buffer.extend(bits_nuevos)
-        if len(self._bit_buffer) > 8192:
-            self._bit_buffer = self._bit_buffer[-8192:]
-
-        return self._extraer_mensajes()
-
-    def _gardner_decode(self, muestras: np.ndarray) -> list[int]:
-        """
-        Aplica Gardner TED sobre el vector de muestras y devuelve
-        los bits NRZI-decodificados.
-        """
-        sps    = AIS_SPS          # 8
-        mu     = self._mu
-        x_prev = self._x_prev_sym
-        gain   = self._gardner_gain
-        bits   = []
-
-        # Arrancar en el centro del primer símbolo disponible
-        i = sps - 1
-
-        while i + sps < len(muestras):
-            x_curr = float(muestras[i])
-            x_mid  = float(muestras[i - sps // 2])  # muestra a T/2 atrás
-
-            # Error de timing Gardner
-            e = x_mid * (np.sign(x_curr) - np.sign(x_prev))
-
-            # Actualizar fracción de muestra (clampeado a ±0.5 para estabilidad)
-            mu -= gain * e
-            mu  = max(-0.5, min(0.5, mu))
-
-            # Decisión de bit (umbral = 0)
-            nivel_actual = 1 if x_curr > 0.0 else 0
-
-            # NRZI decode: un 0 lógico = transición en el nivel físico
-            bit_logico = 1 if nivel_actual == self._ultimo_nivel else 0
-            self._ultimo_nivel = nivel_actual
-            bits.append(bit_logico)
-
-            x_prev = x_curr
-
-            # Avance: sps + corrección entera de mu
-            correccion = int(round(mu))
-            mu -= correccion
-            i  += sps + correccion
-
-        # Guardar estado y sobrante
-        self._mu         = mu
-        self._x_prev_sym = x_prev
-        self._muestra_buffer = muestras[max(0, i - sps + 1):]
-
-        return bits
-
-    def _extraer_mensajes(self) -> list[bytes]:
-        """
-        Busca tramas HDLC (0x7E ... 0x7E) en el buffer de bits,
-        aplica bit-unstuffing y genera cadenas NMEA.
-        """
-        BANDERA  = [0, 1, 1, 1, 1, 1, 1, 0]
         mensajes = []
+        for camino, filtro_dc in enumerate(self._dc):
+            # 5. Quitar DC (el discriminador sigue en rad/muestra a 256 kHz)
+            if filtro_dc is None:
+                limpio = (freq_76k - self._afc).astype(np.float32)
+            else:
+                dc, self._zi_dc[camino] = signal.lfilter(*filtro_dc, freq_76k, zi=self._zi_dc[camino])
+                limpio = (freq_76k - dc).astype(np.float32)
 
-        while True:
-            # Buscar bandera de inicio
-            inicio = -1
-            buf    = self._bit_buffer
-            for i in range(len(buf) - 7):
-                if buf[i:i+8] == BANDERA:
-                    inicio = i + 8
-                    break
-            if inicio == -1:
-                break
+            # 6. Reacomodar en matriz (bits x 8 fases)
+            datos = np.concatenate([self._resto[camino], limpio])
+            n_bits = len(datos) // AIS_SPS
+            self._resto[camino] = datos[n_bits * AIS_SPS:]
+            niveles = (datos[:n_bits * AIS_SPS].reshape(n_bits, AIS_SPS) > 0).astype(np.uint8)
 
-            # Buscar bandera de fin
-            fin = -1
-            for i in range(inicio, len(buf) - 7):
-                if buf[i:i+8] == BANDERA:
-                    fin = i
-                    break
-            if fin == -1:
-                # Mensaje incompleto: conservar desde el inicio de la bandera
-                self._bit_buffer = buf[inicio - 8:]
-                break
+            # 7. NRZI por fase: bit 1 = sin cambio de nivel, bit 0 = transicion
+            previos = np.vstack([self._nivel_prev[camino], niveles[:-1]])
+            bits = (niveles == previos).astype(np.uint8)
+            self._nivel_prev[camino] = niveles[-1].copy()
 
-            payload_crudo = buf[inicio:fin]
+            # 8. HDLC por fase
+            for fase in range(AIS_SPS):
+                carril = camino * AIS_SPS + fase
+                self._bits[carril] += bits[:, fase].tobytes()
+                for nmea in self._extraer_mensajes(carril):
+                    if self._bloque - self._recientes.get(nmea, -999) > self._BLOQUES_DEDUP:
+                        mensajes.append(nmea)
+                    self._recientes[nmea] = self._bloque
 
-            # Bit-unstuffing dentro del payload
-            payload_limpio = []
-            contador_unos  = 0
-            saltar         = False
-            for dato in payload_crudo:
-                if saltar:
-                    saltar = False
-                    continue
-                payload_limpio.append(dato)
-                if dato == 1:
-                    contador_unos += 1
-                    if contador_unos == 5:
-                        saltar        = True   # el siguiente 0 fue insertado
-                        contador_unos = 0
-                else:
-                    contador_unos = 0
+        if mensajes and medido is not None:
+            self._afc += 0.5 * (medido - self._afc)
 
-            nmea = self._bits_a_nmea(payload_limpio)
-            if nmea:
-                mensajes.append(nmea)
-
-            self._bit_buffer = buf[fin:]
-
+        # Limpiar memoria de duplicados
+        if len(self._recientes) > 64:
+            self._recientes = {k: v for k, v in self._recientes.items()
+                               if self._bloque - v <= self._BLOQUES_DEDUP}
         return mensajes
+
+    def _extraer_mensajes(self, fase: int) -> list[bytes]:
+        """Busca tramas entre banderas 0x7E en los bits de una fase."""
+        buf = self._bits[fase]
+        mensajes = []
+        inicio = buf.find(self._BANDERA)
+        while inicio != -1:
+            fin = buf.find(self._BANDERA, inicio + 8)
+            if fin == -1:
+                break
+            crudo = buf[inicio + 8:fin]
+            if (self._MIN_BITS <= len(crudo) <= self._MAX_CRUDO
+                    and self._ABORTO not in crudo):
+                nmea = self._bits_a_nmea(self._quitar_stuffing(crudo))
+                if nmea:
+                    mensajes.append(nmea)
+            inicio = fin
+
+        # Conservar solo lo que puede ser una trama en curso
+        if inicio == -1:
+            self._bits[fase] = buf[-8:]
+        elif len(buf) - inicio > self._MAX_CRUDO + 16:
+            self._bits[fase] = buf[-8:]
+        else:
+            self._bits[fase] = buf[inicio:]
+        return mensajes
+
+    @staticmethod
+    def _quitar_stuffing(crudo: bytes) -> list[int]:
+        """Elimina el 0 que HDLC inserta despues de cinco 1 seguidos."""
+        limpio = []
+        unos = 0
+        saltar = False
+        for dato in crudo:
+            if saltar:
+                saltar = False
+                unos = 0
+                continue
+            limpio.append(dato)
+            if dato == 1:
+                unos += 1
+                if unos == 5:
+                    saltar = True
+                    unos = 0
+            else:
+                unos = 0
+        return limpio
 
     # Tabla CRC-CCITT reflejada para verificación FCS HDLC
     # Polinomio 0x1021 reflejado = 0x8408, init=0xFFFF, xorout=0xFFFF
@@ -475,32 +615,78 @@ class ProcesadorAIS:
 
         payload_bits_total = len(payload_bytes) * 8
 
+        # Validar que la longitud corresponda al tipo de mensaje. Con tantos
+        # decodificadores revisando ruido, de vez en cuando una basura pasa el
+        # CRC de 16 bits por casualidad; casi nunca con la longitud correcta.
+        tipo = payload_bytes[0] >> 2
+        rango = self._LONGITUD_POR_TIPO.get(tipo)
+        if rango is None:
+            return None
+        if isinstance(rango, set):
+            if payload_bits_total not in {-(-n // 8) * 8 for n in rango}:
+                return None
+        else:
+            minimo, maximo = rango
+            if not (minimo <= payload_bits_total <= -(-maximo // 8) * 8):
+                return None
+
         try:
             encoder = SixBitNibleEncoder()
             payload_ascii, fill_bits = encoder.encode(payload_bytes, payload_bits_total)
         except Exception:
             return None
 
-        cuerpo   = f"AIVDM,1,1,,B,{payload_ascii},{fill_bits}"
+        cuerpo   = f"AIVDM,1,1,,{self.canal},{payload_ascii},{fill_bits}"
         checksum = 0
         for c in cuerpo:
             checksum ^= ord(c)
 
         return f"!{cuerpo}*{checksum:02X}".encode('ascii')
 
+class ProcesadorAISDual:
+    """
+    Escucha los dos canales AIS a la vez con una sola sintonia.
+
+    El SDR se sintoniza en FRECUENCIA_AIS_CENTRO (162.000 MHz). Con 256 kHz de
+    ancho de banda caben el canal A (161.975 MHz, -25 kHz) y el B (162.025 MHz,
+    +25 kHz). Cada uno se lleva a 0 Hz con un oscilador digital y se decodifica
+    con su propio ProcesadorAIS.
+    """
+
+    def __init__(self, sr: int, audio_sr: int):
+        self.sr = sr
+        self._canales = []
+        for canal, freq in (('A', FRECUENCIA_AIS_A), ('B', FRECUENCIA_AIS_B)):
+            desplaz = freq - FRECUENCIA_AIS_CENTRO
+            # Periodo exacto del oscilador en muestras (25 kHz @ 256 kHz -> 256)
+            periodo = sr // np.gcd(sr, abs(desplaz))
+            osc = np.exp(-2j * np.pi * desplaz * np.arange(periodo) / sr)
+            self._canales.append((canal, osc, ProcesadorAIS(sr, audio_sr, canal)))
+        self._n = 0
+
+    def procesar(self, muestras: np.ndarray) -> list[bytes]:
+        # Quitar el pico DC del RTL antes de mezclar (si no, cae dentro de un canal)
+        muestras = muestras - np.mean(muestras)
+        mensajes = []
+        for canal, osc, proc in self._canales:
+            idx = (self._n + np.arange(len(muestras))) % len(osc)
+            mensajes += proc.procesar(muestras * osc[idx])
+        self._n += len(muestras)
+        return mensajes
+
+
 def main():
     print(f"--- NaviWave corriendo en {FRECUENCIA_CENTRAL/1e6} MHz ---")
     sdr = None
     try:
-        sdr = ClienteRtlTcpPuro(host=RTL_TCP_HOST, port=RTL_TCP_PORT)
-        sdr.sample_rate = SAMPLE_RATE
-        sdr.center_freq = FRECUENCIA_CENTRAL
-        sdr.gain        = GANANCIA
+        sdr = abrir_sdr()
 
         proc      = ProcesadorNaviWave(SAMPLE_RATE, AUDIO_RATE)
         squelch   = SquelchAdaptativo(margen_db=8)
         grabador  = GrabadorFondo(AUDIO_RATE)
-        proc_ais  = ProcesadorAIS(SAMPLE_RATE, AUDIO_RATE)
+        proc_ais  = ProcesadorAISDual(SAMPLE_RATE, AUDIO_RATE)
+        db_gestor = GestorBaseDatos()        # crea / actualiza las tablas una sola vez
+        emisor    = EmisorAudioVivo(URL_EMISOR_AUDIO)
 
         grabando             = False
         bloques_silencio     = 0
@@ -524,21 +710,21 @@ def main():
                     try:
                         raw_samples = sdr.read_samples(16384)
                     except Exception as e:
-                        # 2. CAPTURAR ERRORES DE RED ADEMÁS DE USB
+                        # Errores del USB (dispositivo desconectado o bloqueado)
                         err_str = str(e).upper()
-                        if 'LIBUSB_ERROR' in err_str or "PIPE" in err_str or "CONNECTION" in err_str or "SOCKET" in err_str:
-                            print(f"\n[⚠️ WARNING] Desconexión del servidor TCP. Reconectando... ({e})")
+                        if 'LIBUSB_ERROR' in err_str or 'PIPE' in err_str or 'USB' in err_str:
+                            print(f"\n[⚠️ WARNING] Se perdio el RTL-SDR USB. Reintentando... ({e})")
                             try:
                                 sdr.close()
-                            except:
-                                pass # Ignorar errores al cerrar un socket ya roto
-                            time.sleep(2)
-                            
-                            # RECONECTAR TCP
-                            sdr = ClienteRtlTcpPuro(host=RTL_TCP_HOST, port=RTL_TCP_PORT)
-                            sdr.sample_rate = SAMPLE_RATE
-                            sdr.center_freq = FRECUENCIA_CENTRAL
-                            sdr.gain        = GANANCIA
+                            except Exception:
+                                pass
+                            sdr = None
+                            while sdr is None:
+                                time.sleep(2)
+                                try:
+                                    sdr = abrir_sdr()
+                                except Exception as e2:
+                                    print(f"[⚠️ WARNING] No se pudo reabrir el RTL-SDR: {e2}")
                             continue
                         else:
                             raise
@@ -559,12 +745,14 @@ def main():
                         audio_output = proc.procesar(raw_samples)
                         stream.write(audio_output.reshape(-1, 1))
                         grabador.grabar(audio_output)
+                        emisor.enviar(audio_output)
                         print(f"\r[VOZ 🟢] Pwr: {pwr:>6.1f} | Piso: {piso:>6.1f} | Umbral: {umbral:>6.1f}  ", end="")
                     else:
                         if grabando:
                             bloques_silencio += 1
                             audio_output = proc.procesar(raw_samples)
                             stream.write(audio_output.reshape(-1, 1))
+                            emisor.enviar(audio_output)
                             print(f"\r[TAIL 🟡] Esperando... {bloques_silencio}/{BLOQUES_PARA_CORTAR}        ", end="")
                             if bloques_silencio >= BLOQUES_PARA_CORTAR:
                                 grabador.detener()
@@ -580,17 +768,16 @@ def main():
 
                 # ── TRANSICIÓN → AIS ──────────────────────────────────
                 if ESTADO_ACTUAL == "SALTANDO_AIS":
-                    sdr.center_freq = FRECUENCIA_AIS
-                    sdr.gain        = 'auto'
+                    sdr.center_freq = FRECUENCIA_AIS_CENTRO
+                    configurar_ganancia(sdr, 'auto')
                     for _ in range(3):
                         sdr.read_samples(16384)      # flush del buffer del SDR
-                    proc_ais = ProcesadorAIS(SAMPLE_RATE, AUDIO_RATE)   # estado limpio
+                    proc_ais = ProcesadorAISDual(SAMPLE_RATE, AUDIO_RATE)   # estado limpio
                     ESTADO_ACTUAL = "AIS"
-                    print("\n[🔁 CAMBIO] Frecuencia AIS activa")
+                    print("\n[🔁 CAMBIO] AIS activo: canales A (161.975) y B (162.025)")
 
                 # ── ESTADO AIS ────────────────────────────────────────
                 while ESTADO_ACTUAL == "AIS":
-                    db_gestor = GestorBaseDatos()
                     stream.write(np.zeros((3072, 1), dtype='float32'))
                     raw_samples = sdr.read_samples(16384)
 
@@ -599,31 +786,17 @@ def main():
                     for mensaje in lista_mensajes:
                         print(f"\n[RAW ] {mensaje.decode('ascii', errors='replace')}")
                         try:
-                            barco = decode(mensaje)
-                            mmsi  = getattr(barco, 'mmsi', None)
-                            mtype = getattr(barco, 'msg_type', '?')
+                            datos = extraer_datos_barco(decode(mensaje))
 
-                            # Mostrar cualquier mensaje que pyais decodifique sin excepción.
-                            # Sin filtros de MMSI ni geográficos: aceptamos todo lo que llega.
-                            lat  = getattr(barco, 'lat',      None)
-                            lon  = getattr(barco, 'lon',      None)
-                            name = getattr(barco, 'shipname', None)
-                            sog  = getattr(barco, 'speed',    None)
+                            if len(str(datos["mmsi"])) == 9:
+                                db_gestor.saveBarcos(datos)
 
-                            objBarco = {"tipo": mtype,
-                                        "mmsi": mmsi,
-                                        "nombre": name,
-                                        "lat": lat,
-                                        "lon": lon}
-                            
-                            if len(str(mmsi)) == 9:
-                                db_gestor.saveBarcos(objBarco)
-
-                            partes = [f"tipo={mtype}", f"MMSI={mmsi}"]
-                            if lat  is not None: partes.append(f"Lat={lat:.4f}")
-                            if lon  is not None: partes.append(f"Lon={lon:.4f}")
-                            if name and name.strip(): partes.append(f"Nombre={name.strip()}")
-                            if sog  is not None: partes.append(f"SOG={sog}kn")
+                            partes = [f"tipo={datos['tipo']}", f"MMSI={datos['mmsi']}"]
+                            if datos["lat"] is not None: partes.append(f"Lat={datos['lat']:.4f} Lon={datos['lon']:.4f}")
+                            if datos["nombre"]: partes.append(f"Nombre={datos['nombre']}")
+                            if datos["velocidad"] is not None: partes.append(f"SOG={datos['velocidad']}kn")
+                            if datos["rumbo"] is not None: partes.append(f"COG={datos['rumbo']}")
+                            if datos["tipo_barco"] is not None: partes.append(f"TipoBarco={datos['tipo_barco']}")
 
                             print(f"[DECO] {' | '.join(partes)}")
 
@@ -641,7 +814,7 @@ def main():
                 bloques_silencio       = 0
                 bloques_silencio_total = 0
                 sdr.center_freq        = FRECUENCIA_CENTRAL
-                sdr.gain               = GANANCIA
+                configurar_ganancia(sdr, GANANCIA)
                 print("\n[🔁 CAMBIO] Frecuencia de voz activa")
 
     except KeyboardInterrupt:
@@ -651,6 +824,8 @@ def main():
     except Exception as e:
         print(f"\n[ERROR SDR] {e}")
     finally:
+        if 'emisor' in locals():
+            emisor.cerrar()
         if sdr:
             sdr.close()
             print("[OK] SDR cerrado correctamente.")

@@ -9,6 +9,8 @@ bin/
 *.jar
 *.war
 *.ear
+# ...excepto el wrapper de Gradle: sin el, gradlew no funciona en una copia nueva del repo
+!gradle/wrapper/gradle-wrapper.jar
 
 # Secrets and Local Configurations
 .env

@@ -1,5 +1,7 @@
 package com.slyblasco.frontend.audiovivo;
 
+import com.slyblasco.frontend.api.ConfiguracionServidor;
+
 import javax.sound.sampled.AudioFormat;
 import javax.sound.sampled.AudioSystem;
 import javax.sound.sampled.DataLine;
@@ -103,9 +105,11 @@ public class AudioVivoCliente {
         hiloReproduccion.setDaemon(true);
         hiloReproduccion.start();
 
-        HttpClient.newHttpClient()
-                .newWebSocketBuilder()
-                .buildAsync(uri, new Escucha())
+        WebSocket.Builder constructor = HttpClient.newHttpClient().newWebSocketBuilder();
+        // Si la pantalla corre en otra computadora, el backend pide el token para dejarla escuchar
+        String token = ConfiguracionServidor.token();
+        if (!token.isEmpty()) constructor.header(ConfiguracionServidor.ENCABEZADO_TOKEN, token);
+        constructor.buildAsync(uri, new Escucha())
                 .exceptionally(error -> {
                     fallar("No se pudo conectar al backend: " + causa(error));
                     return null;

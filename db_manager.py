@@ -1,5 +1,5 @@
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
 import os
@@ -7,6 +7,21 @@ import os
 # Ruta de la base de datos. Se define en UN solo lugar: la variable de entorno NAVIWAVE_DB.
 # Si no existe, usa naviwave.db en la carpeta desde donde se ejecuta (la raiz del proyecto).
 DB_PATH = os.environ.get("NAVIWAVE_DB", "naviwave.db")
+
+ZONA_HORARIA = ZoneInfo("America/Hermosillo")
+DIAS_HISTORIAL = 7   # dias que se guardan las posiciones de cada barco (trayectoria)
+
+# Columnas de "barcos" agregadas despues de la version original
+COLUMNAS_NUEVAS_BARCOS = [
+    ("velocidad", "REAL"),     # nudos (SOG)
+    ("rumbo", "REAL"),         # grados sobre el fondo (COG)
+    ("heading", "INTEGER"),    # grados hacia donde apunta la proa
+    ("tipo_barco", "INTEGER"), # codigo ITU del tipo de barco (pesca, carga, ...); "tipo" es el tipo de MENSAJE AIS
+]
+
+
+def ahora_local():
+    return datetime.now(ZONA_HORARIA)
 
 class GestorBaseDatos:
     def __init__(self):
@@ -40,6 +55,37 @@ class GestorBaseDatos:
                         fecha_actualizada TIMESTAMP
                     )
                 """)
+
+                # Columnas que se agregaron despues: en una base vieja se crean sin perder datos.
+                existentes = {fila[1] for fila in cursor.execute("PRAGMA table_info(barcos)")}
+                for columna, tipo_sql in COLUMNAS_NUEVAS_BARCOS:
+                    if columna not in existentes:
+                        cursor.execute(f"ALTER TABLE barcos ADD COLUMN {columna} {tipo_sql}")
+
+                # Historial de posiciones (la trayectoria de cada barco)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS posiciones (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        mmsi INTEGER NOT NULL,
+                        lat REAL NOT NULL,
+                        lon REAL NOT NULL,
+                        velocidad REAL,
+                        rumbo REAL,
+                        fecha TIMESTAMP NOT NULL
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_posiciones_mmsi_fecha ON posiciones (mmsi, fecha)")
+
+                # AIS usa lat 91 / lon 181 para "no disponible" y algunos equipos sin GPS mandan 0,0.
+                # Se limpian las que se hayan guardado antes como si fueran reales.
+                cursor.execute("""
+                    UPDATE barcos SET lat = NULL, lon = NULL
+                    WHERE lat IS NOT NULL AND (lat > 90 OR lat < -90 OR lon > 180 OR lon < -180 OR (lat = 0 AND lon = 0))
+                """)
+
+                # El historial se conserva DIAS_HISTORIAL dias
+                limite = (ahora_local() - timedelta(days=DIAS_HISTORIAL)).strftime("%Y-%m-%d %H:%M:%S")
+                cursor.execute("DELETE FROM posiciones WHERE fecha < ?", (limite,))
 
                 self.connection.commit()
         except sqlite3.Error as e:
@@ -95,8 +141,7 @@ class GestorBaseDatos:
     def saveBarcos(self, barco):
         """Registra un barco por primera vez o actualiza sus datos y su fecha de movimiento"""
         
-        zona_sonora = ZoneInfo("America/Hermosillo")
-        hora_local = datetime.now(zona_sonora).strftime("%Y-%m-%d %H:%M:%S")
+        hora_local = ahora_local().strftime("%Y-%m-%d %H:%M:%S")
 
         if isinstance(barco, dict):
             tipo = barco.get('tipo')
@@ -104,8 +149,17 @@ class GestorBaseDatos:
             nombre = barco.get('nombre')
             lat = barco.get('lat')
             lon = barco.get('lon')
+            velocidad = barco.get('velocidad')
+            rumbo = barco.get('rumbo')
+            heading = barco.get('heading')
+            tipo_barco = barco.get('tipo_barco')
         else:
             tipo, mmsi, nombre, lat, lon = barco
+            velocidad = rumbo = heading = tipo_barco = None
+
+        # Un nombre vacio no debe borrar el que ya se conocia
+        if nombre is not None and not str(nombre).strip():
+            nombre = None
 
         try:
             conn = sqlite3.connect(DB_PATH)
@@ -117,21 +171,34 @@ class GestorBaseDatos:
 
             if registro_existente:
                 # SI YA EXISTE: Se actualiza datos y SOLO la fecha_actualizada.
+                # Cada dato solo se reemplaza si el mensaje lo trae (COALESCE): un mensaje de nombre
+                # no borra la posicion, ni uno de posicion borra el nombre.
                 cursor.execute('''
-                    UPDATE barcos 
-                    SET tipo = ?, 
-                        nombre = COALESCE(?, nombre), 
-                        lat = COALESCE(?, lat), 
-                        lon = COALESCE(?, lon), 
+                    UPDATE barcos
+                    SET tipo = ?,
+                        nombre = COALESCE(?, nombre),
+                        lat = COALESCE(?, lat),
+                        lon = COALESCE(?, lon),
+                        velocidad = COALESCE(?, velocidad),
+                        rumbo = COALESCE(?, rumbo),
+                        heading = COALESCE(?, heading),
+                        tipo_barco = COALESCE(?, tipo_barco),
                         fecha_actualizada = ?
                     WHERE mmsi = ?
-                ''', (tipo, nombre, lat, lon, hora_local, mmsi))
+                ''', (tipo, nombre, lat, lon, velocidad, rumbo, heading, tipo_barco, hora_local, mmsi))
             else:
                 # SI ES NUEVO: Se inserta la fila y se asigna la misma hora a ambos campos
                 cursor.execute('''
-                    INSERT INTO barcos (tipo, mmsi, nombre, lat, lon, fecha_creacion, fecha_actualizada) 
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''', (tipo, mmsi, nombre, lat, lon, hora_local, hora_local))
+                    INSERT INTO barcos (tipo, mmsi, nombre, lat, lon, velocidad, rumbo, heading, tipo_barco,
+                                        fecha_creacion, fecha_actualizada)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (tipo, mmsi, nombre, lat, lon, velocidad, rumbo, heading, tipo_barco, hora_local, hora_local))
+
+            # Cada posicion valida se agrega al historial (trayectoria)
+            if lat is not None and lon is not None:
+                cursor.execute('''
+                    INSERT INTO posiciones (mmsi, lat, lon, velocidad, rumbo, fecha) VALUES (?, ?, ?, ?, ?, ?)
+                ''', (int(mmsi), lat, lon, velocidad, rumbo, hora_local))
 
             conn.commit()
             
