@@ -40,17 +40,24 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 
 public class NaviWaveController {
 
     private static final int REFRESCO_SEGUNDOS = 10;
     private static final int HORAS_TRAYECTORIA = 24;   // cuanto historial se dibuja del barco seleccionado
-    private static final DateTimeFormatter FORMATO_FECHA = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss");
+    // Las fechas de la base son hora de Hermosillo, en texto y sin zona ("2026-12-05 17:00:00").
+    // Jackson, si no se le dice la zona, las lee como UTC y en pantalla salian 7 horas antes.
+    // Se leen y se muestran en esta zona para que coincidan con la base en cualquier computadora.
+    private static final ZoneId ZONA = ZoneId.of("America/Hermosillo");
+    private static final DateTimeFormatter FORMATO_FECHA = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss").withZone(ZONA);
 
     private static final String ESTILO_BLOQUE =
             "-fx-background-color: white; -fx-border-color: #b0b0b0; -fx-border-radius: 4; "
@@ -60,7 +67,7 @@ public class NaviWaveController {
             + "-fx-border-radius: 4; -fx-background-radius: 4; -fx-padding: 7; -fx-cursor: hand;";
 
     private final ApiCalls api = new ApiCalls();
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = new ObjectMapper().setTimeZone(TimeZone.getTimeZone(ZONA));
 
     @FXML private ScrollPane scrollLista;
     @FXML private VBox listaBarcos;
@@ -87,6 +94,7 @@ public class NaviWaveController {
     @FXML private TableView<AudioModel> tablaAudios;
     @FXML private TableColumn<AudioModel, String> colFecha;
     @FXML private TableColumn<AudioModel, String> colNombre;
+    @FXML private Label lblEstadoAudios;   // junto al boton "Actualizar": cuando se cargo la lista o por que fallo
     @FXML private Label lblAudioActual;
     @FXML private Label lblTiempo;
     @FXML private Button btnPlayPausa;
@@ -286,7 +294,7 @@ public class NaviWaveController {
     private VBox crearBloque(BarcoModel barco) {
         String nombre = (barco.getNombre() == null || barco.getNombre().isBlank()) ? "(sin nombre)" : barco.getNombre();
         Timestamp visto = barco.getFechaActualizada();
-        String fecha = (visto == null) ? "?" : visto.toLocalDateTime().format(FORMATO_FECHA);
+        String fecha = formatearFecha(visto);
 
         Label lblNombre = etiqueta("- " + nombre);
         lblNombre.setStyle("-fx-font-weight: bold;");
@@ -405,6 +413,7 @@ public class NaviWaveController {
     }
 
     private void cargarAudios() {
+        lblEstadoAudios.setText("Actualizando...");
         Task<String> tarea = new Task<>() {
             @Override
             protected String call() {
@@ -412,13 +421,17 @@ public class NaviWaveController {
             }
         };
         tarea.setOnSucceeded(e -> mostrarAudios(tarea.getValue()));
-        tarea.setOnFailed(e -> System.err.println("No se pudo cargar las grabaciones: " + tarea.getException()));
+        tarea.setOnFailed(e -> {
+            System.err.println("No se pudo cargar las grabaciones: " + tarea.getException());
+            lblEstadoAudios.setText("No se pudo cargar la lista.");
+        });
         iniciarHilo(tarea, "carga-audios");
     }
 
     private void mostrarAudios(String json) {
         if (json == null || json.isBlank()) {
             System.err.println("Sin respuesta del backend al pedir las grabaciones.");
+            lblEstadoAudios.setText("Sin respuesta del backend (revisa \"Conexion...\").");
             return;
         }
         List<AudioModel> audios;
@@ -426,8 +439,12 @@ public class NaviWaveController {
             audios = mapper.readValue(json, new TypeReference<List<AudioModel>>() {});
         } catch (JsonProcessingException ex) {
             System.err.println("JSON de audios invalido: " + ex.getMessage());
+            lblEstadoAudios.setText("Respuesta invalida del backend.");
             return;
         }
+        // Si no hay grabaciones nuevas la tabla se ve igual; este texto muestra que si se actualizo.
+        lblEstadoAudios.setText(audios.size() + " grabaciones - actualizado a las "
+                + LocalTime.now(ZONA).format(DateTimeFormatter.ofPattern("HH:mm:ss")));
         AudioModel previo = tablaAudios.getSelectionModel().getSelectedItem();
         Integer idPrevio = (previo == null) ? null : previo.getId();
 
@@ -575,7 +592,7 @@ public class NaviWaveController {
     }
 
     private String formatearFecha(Timestamp fecha) {
-        return (fecha == null) ? "?" : fecha.toLocalDateTime().format(FORMATO_FECHA);
+        return (fecha == null) ? "?" : FORMATO_FECHA.format(fecha.toInstant());
     }
 
     private void iniciarHilo(Task<?> tarea, String nombre) {
