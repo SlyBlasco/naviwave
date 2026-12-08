@@ -335,7 +335,7 @@ public class NaviWaveController {
         return valor == null ? "?" : String.format(Locale.ROOT, "%.5f", valor);
     }
 
-    /** "Velocidad: 8.5 nudos  Rumbo: 123Â°", o null si el barco no ha mandado esos datos. */
+    /** "Velocidad: 8.5 nudos  Rumbo: 123 grados", o null si el barco no ha mandado esos datos. */
     private String movimiento(BarcoModel barco) {
         StringBuilder texto = new StringBuilder();
         if (barco.getVelocidad() != null) {
@@ -343,7 +343,7 @@ public class NaviWaveController {
         }
         if (barco.getRumbo() != null) {
             if (!texto.isEmpty()) texto.append("  ");
-            texto.append(String.format(Locale.ROOT, "Rumbo: %.0fÂ°", barco.getRumbo()));
+            texto.append(String.format(Locale.ROOT, "Rumbo: %.0f°", barco.getRumbo()));   // ° = simbolo de grados
         }
         return texto.isEmpty() ? null : texto.toString();
     }
