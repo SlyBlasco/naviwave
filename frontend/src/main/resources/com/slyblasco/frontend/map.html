@@ -35,19 +35,37 @@
     reportar('tamano del mapa: ' + mapa.getSize().x + 'x' + mapa.getSize().y);
   }, 500);
 
+  var capaRuta = L.layerGroup().addTo(mapa);   // trayectoria del barco seleccionado (debajo de los barcos)
   var capa = L.layerGroup().addTo(mapa);
   var marcadores = {};      // mmsi -> marcador
+  var direcciones = {};     // mmsi -> grados hacia donde va (o null si no se sabe)
   var seleccionado = null;  // mmsi del barco seleccionado
   var primeraVez = true;
 
-  // Iconito de barco en SVG (no depende de emojis ni de archivos externos)
-  function iconoBarco(sel) {
+  // Hacia donde va el barco: la proa (heading) si la manda; si no, el rumbo sobre el fondo,
+  // pero solo si se esta moviendo (parado, el rumbo no significa nada).
+  function direccion(b) {
+    if (b.heading != null) return b.heading;
+    if (b.rumbo != null && b.velocidad != null && b.velocidad >= 0.5) return b.rumbo;
+    return null;
+  }
+
+  // Iconos en SVG (no dependen de emojis ni de archivos externos).
+  // Con direccion: una flecha vista desde arriba, girada. Sin direccion: el barquito de lado.
+  function iconoBarco(sel, grados) {
     var color = sel ? '#e53935' : '#1565c0';
     var tam = sel ? 34 : 24;
-    var svg = '<svg width="' + tam + '" height="' + tam + '" viewBox="0 0 24 24">' +
-              '<path d="M3 15l2 5h14l2-5H3z" fill="' + color + '"/>' +
-              '<path d="M11 3v10H5l6-10z" fill="' + color + '"/>' +
-              '<path d="M13 6v7h6l-6-7z" fill="' + color + '" fill-opacity="0.55"/></svg>';
+    var svg;
+    if (grados != null) {
+      svg = '<svg width="' + tam + '" height="' + tam + '" viewBox="0 0 24 24" style="transform: rotate(' +
+            Number(grados) + 'deg)">' +
+            '<path d="M12 2l7 19-7-4-7 4z" fill="' + color + '" stroke="white" stroke-width="1"/></svg>';
+    } else {
+      svg = '<svg width="' + tam + '" height="' + tam + '" viewBox="0 0 24 24">' +
+            '<path d="M3 15l2 5h14l2-5H3z" fill="' + color + '"/>' +
+            '<path d="M11 3v10H5l6-10z" fill="' + color + '"/>' +
+            '<path d="M13 6v7h6l-6-7z" fill="' + color + '" fill-opacity="0.55"/></svg>';
+    }
     return L.divIcon({ className: '', html: svg, iconSize: [tam, tam], iconAnchor: [tam / 2, tam / 2] });
   }
 
@@ -56,11 +74,13 @@
     var lista = JSON.parse(jsonTexto);
     capa.clearLayers();
     marcadores = {};
+    direcciones = {};
     var puntos = [];
     lista.forEach(function (b) {
       // Se omiten posiciones vacias o fuera de rango (AIS usa 91 / 181 como "no disponible")
       if (b.lat == null || b.lon == null || Math.abs(b.lat) > 90 || Math.abs(b.lon) > 180) return;
-      var m = L.marker([b.lat, b.lon], { icon: iconoBarco(b.mmsi === seleccionado) });
+      direcciones[b.mmsi] = direccion(b);
+      var m = L.marker([b.lat, b.lon], { icon: iconoBarco(b.mmsi === seleccionado, direcciones[b.mmsi]) });
       // El nombre llega por radio: se muestra como TEXTO, nunca como HTML.
       var tip = document.createElement('span');
       tip.textContent = b.nombre || ('MMSI ' + b.mmsi);
@@ -80,17 +100,32 @@
   // desdeMapa = false -> lo pidio Java (click en la lista): se centra el mapa en el barco.
   function seleccionar(mmsi, desdeMapa) {
     if (seleccionado !== null && marcadores[seleccionado]) {
-      marcadores[seleccionado].setIcon(iconoBarco(false));
+      marcadores[seleccionado].setIcon(iconoBarco(false, direcciones[seleccionado]));
       marcadores[seleccionado].setZIndexOffset(0);
     }
     seleccionado = mmsi;
     var m = marcadores[mmsi];
     if (m) {
-      m.setIcon(iconoBarco(true));
+      m.setIcon(iconoBarco(true, direcciones[mmsi]));
       m.setZIndexOffset(1000);
       if (!desdeMapa) mapa.setView(m.getLatLng(), Math.max(mapa.getZoom(), 13));
     }
     if (desdeMapa && window.javaBridge) window.javaBridge.barcoSeleccionado(mmsi);
+  }
+
+  // Java llama a esta funcion con la trayectoria (JSON, de la posicion mas vieja a la mas nueva)
+  // del barco seleccionado. Con "[]" se borra.
+  function setTrayectoria(jsonTexto) {
+    capaRuta.clearLayers();
+    var puntos = JSON.parse(jsonTexto)
+      .filter(function (p) { return p.lat != null && p.lon != null; })
+      .map(function (p) { return [p.lat, p.lon]; });
+    if (puntos.length === 0) return;
+    if (puntos.length > 1) {
+      L.polyline(puntos, { color: '#e53935', weight: 3, opacity: 0.8, dashArray: '6 6' }).addTo(capaRuta);
+    }
+    // Punto donde empezo la trayectoria
+    L.circleMarker(puntos[0], { radius: 4, color: '#e53935', fillOpacity: 1 }).addTo(capaRuta);
   }
 </script>
 </body>

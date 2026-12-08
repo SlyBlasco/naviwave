@@ -8,6 +8,7 @@ import com.slyblasco.frontend.api.ConfiguracionServidor;
 import com.slyblasco.frontend.audiovivo.AudioVivoCliente;
 import com.slyblasco.frontend.models.AudioModel;
 import com.slyblasco.frontend.models.BarcoModel;
+import com.slyblasco.frontend.models.TiposBarco;
 import javafx.animation.Animation;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
@@ -17,6 +18,7 @@ import javafx.concurrent.Task;
 import javafx.concurrent.Worker;
 import javafx.fxml.FXML;
 import javafx.scene.control.Button;
+import javafx.scene.control.CheckBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.ProgressBar;
 import javafx.scene.control.ScrollPane;
@@ -38,18 +40,24 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 
 public class NaviWaveController {
 
-    // true = solo barcos vistos en las ultimas 24 h; false = todos (util para probar con datos viejos)
-    private static final boolean SOLO_ULTIMAS_24H = false;
     private static final int REFRESCO_SEGUNDOS = 10;
-    private static final DateTimeFormatter FORMATO_FECHA = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss");
+    private static final int HORAS_TRAYECTORIA = 24;   // cuanto historial se dibuja del barco seleccionado
+    // Las fechas de la base son hora de Hermosillo, en texto y sin zona ("2026-12-05 17:00:00").
+    // Jackson, si no se le dice la zona, las lee como UTC y en pantalla salian 7 horas antes.
+    // Se leen y se muestran en esta zona para que coincidan con la base en cualquier computadora.
+    private static final ZoneId ZONA = ZoneId.of("America/Hermosillo");
+    private static final DateTimeFormatter FORMATO_FECHA = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss").withZone(ZONA);
 
     private static final String ESTILO_BLOQUE =
             "-fx-background-color: white; -fx-border-color: #b0b0b0; -fx-border-radius: 4; "
@@ -59,17 +67,23 @@ public class NaviWaveController {
             + "-fx-border-radius: 4; -fx-background-radius: 4; -fx-padding: 7; -fx-cursor: hand;";
 
     private final ApiCalls api = new ApiCalls();
-    private final ObjectMapper mapper = new ObjectMapper();
+    private final ObjectMapper mapper = new ObjectMapper().setTimeZone(TimeZone.getTimeZone(ZONA));
 
     @FXML private ScrollPane scrollLista;
     @FXML private VBox listaBarcos;
     @FXML private WebView webMapa;
+    // Palomita = solo barcos vistos en las ultimas 24 h; sin palomita = todos (activada por defecto en el FXML)
+    @FXML private CheckBox chkUltimas24h;
 
     private final Map<Integer, VBox> bloques = new HashMap<>();
     private Integer mmsiSeleccionado = null;
     private String ultimoJson = "[]";
     private boolean mapaListo = false;
     private boolean cargando = false;
+    // Sube cada vez que cambia el filtro; la respuesta de una carga con el filtro anterior se descarta.
+    private int versionFiltro = 0;
+    // Sube con cada pedido de trayectoria; las respuestas de pedidos viejos se descartan.
+    private int contadorTrayectoria = 0;
 
     // Se guarda en un campo a proposito: si solo vive dentro de un metodo, el recolector de basura
     // puede eliminarlo y el JavaScript dejaria de poder llamarlo.
@@ -80,6 +94,7 @@ public class NaviWaveController {
     @FXML private TableView<AudioModel> tablaAudios;
     @FXML private TableColumn<AudioModel, String> colFecha;
     @FXML private TableColumn<AudioModel, String> colNombre;
+    @FXML private Label lblEstadoAudios;   // junto al boton "Actualizar": cuando se cargo la lista o por que fallo
     @FXML private Label lblAudioActual;
     @FXML private Label lblTiempo;
     @FXML private Button btnPlayPausa;
@@ -92,6 +107,7 @@ public class NaviWaveController {
     @FXML private Slider sliderVolumen;
 
     private AudioVivoCliente audioVivo;
+    @FXML private Button btnConexion;
 
     private MediaPlayer reproductor;
     private Integer idCargado = null;
@@ -163,21 +179,36 @@ public class NaviWaveController {
 
     // ---------- Carga de datos (sin congelar la ventana) ----------
 
+    /** Recarga periodica: si ya hay una carga en curso, se salta esta vuelta. */
     private void cargarBarcos() {
         if (cargando) return;
+        iniciarCargaBarcos();
+    }
+
+    /** Al poner o quitar la palomita se recarga en ese momento, sin esperar al siguiente refresco. */
+    @FXML
+    private void cambiarFiltro24h() {
+        versionFiltro++;
+        iniciarCargaBarcos();
+    }
+
+    private void iniciarCargaBarcos() {
         cargando = true;
+        // Se lee aqui, en el hilo de la interfaz: los controles no se deben tocar desde el hilo de fondo.
+        final boolean solo24h = chkUltimas24h.isSelected();
+        final int version = versionFiltro;
 
         Task<String> tarea = new Task<>() {
             @Override
             protected String call() {
                 // Corre en un hilo aparte: la llamada HTTP puede tardar sin bloquear la interfaz.
-                return SOLO_ULTIMAS_24H ? api.getJSONBarcos24Horas() : api.getJSONTodosBarcos();
+                return solo24h ? api.getJSONBarcos24Horas() : api.getJSONTodosBarcos();
             }
         };
         // Estos dos corren de vuelta en el hilo de la interfaz, donde si se pueden tocar los controles.
         tarea.setOnSucceeded(e -> {
             cargando = false;
-            mostrarBarcos(tarea.getValue());
+            if (version == versionFiltro) mostrarBarcos(tarea.getValue());
         });
         tarea.setOnFailed(e -> {
             cargando = false;
@@ -192,6 +223,10 @@ public class NaviWaveController {
     private void mostrarBarcos(String json) {
         if (json == null || json.isBlank()) {
             System.err.println("Sin respuesta del backend; se conserva lo que ya se mostraba.");
+            if (bloques.isEmpty()) {
+                listaBarcos.getChildren().setAll(etiqueta("Sin conexion con el backend ("
+                        + ConfiguracionServidor.servidor() + "). Revisa la direccion con el boton \"Conexion...\"."));
+            }
             return;
         }
         List<BarcoModel> barcos;
@@ -204,6 +239,34 @@ public class NaviWaveController {
         ultimoJson = json;
         reconstruirLista(barcos);
         enviarBarcosAlMapa();
+        // La trayectoria del barco seleccionado tambien se actualiza en cada refresco
+        if (mmsiSeleccionado != null) cargarTrayectoria(mmsiSeleccionado);
+        else limpiarTrayectoria();
+    }
+
+    // ---------- Trayectoria del barco seleccionado ----------
+
+    private void cargarTrayectoria(int mmsi) {
+        final int solicitud = ++contadorTrayectoria;
+        Task<String> tarea = new Task<>() {
+            @Override
+            protected String call() {
+                return api.getJSONTrayectoria(mmsi, HORAS_TRAYECTORIA);
+            }
+        };
+        tarea.setOnSucceeded(e -> {
+            // Si mientras tanto se eligio otro barco, esta respuesta ya no sirve
+            if (solicitud != contadorTrayectoria || !Integer.valueOf(mmsi).equals(mmsiSeleccionado)) return;
+            String json = tarea.getValue();
+            if (mapaListo && json != null && !json.isBlank()) ventanaMapa().call("setTrayectoria", json);
+        });
+        tarea.setOnFailed(e -> System.err.println("No se pudo cargar la trayectoria: " + tarea.getException()));
+        iniciarHilo(tarea, "carga-trayectoria");
+    }
+
+    private void limpiarTrayectoria() {
+        contadorTrayectoria++;
+        if (mapaListo) ventanaMapa().call("setTrayectoria", "[]");
     }
 
     // ---------- Lista de bloques ----------
@@ -216,6 +279,11 @@ public class NaviWaveController {
             bloques.put(barco.getMmsi(), bloque);
             listaBarcos.getChildren().add(bloque);
         }
+        if (barcos.isEmpty()) {
+            listaBarcos.getChildren().add(etiqueta(chkUltimas24h.isSelected()
+                    ? "No se han visto barcos en las ultimas 24 h."
+                    : "No hay barcos registrados."));
+        }
         if (mmsiSeleccionado != null && bloques.containsKey(mmsiSeleccionado)) {
             marcarBloque(mmsiSeleccionado);
         } else {
@@ -226,7 +294,7 @@ public class NaviWaveController {
     private VBox crearBloque(BarcoModel barco) {
         String nombre = (barco.getNombre() == null || barco.getNombre().isBlank()) ? "(sin nombre)" : barco.getNombre();
         Timestamp visto = barco.getFechaActualizada();
-        String fecha = (visto == null) ? "?" : visto.toLocalDateTime().format(FORMATO_FECHA);
+        String fecha = formatearFecha(visto);
 
         Label lblNombre = etiqueta("- " + nombre);
         lblNombre.setStyle("-fx-font-weight: bold;");
@@ -234,7 +302,13 @@ public class NaviWaveController {
         Label lblPos = etiqueta("- Lat: " + coordenada(barco.getLat()) + "  Lon: " + coordenada(barco.getLon()));
         Label lblFecha = etiqueta("- Ultima vez visto: " + fecha);
 
-        VBox bloque = new VBox(2, lblNombre, lblMmsi, lblPos, lblFecha);
+        VBox bloque = new VBox(2, lblNombre, lblMmsi);
+        String tipoBarco = TiposBarco.describir(barco.getTipoBarco());
+        if (tipoBarco != null) bloque.getChildren().add(etiqueta("- Tipo: " + tipoBarco));
+        bloque.getChildren().add(lblPos);
+        String movimiento = movimiento(barco);
+        if (movimiento != null) bloque.getChildren().add(etiqueta("- " + movimiento));
+        bloque.getChildren().add(lblFecha);
         bloque.setStyle(ESTILO_BLOQUE);
         bloque.setOnMouseClicked(e -> seleccionarBarco(barco.getMmsi(), true));
         return bloque;
@@ -250,6 +324,19 @@ public class NaviWaveController {
         return valor == null ? "?" : String.format(Locale.ROOT, "%.5f", valor);
     }
 
+    /** "Velocidad: 8.5 nudos  Rumbo: 123°", o null si el barco no ha mandado esos datos. */
+    private String movimiento(BarcoModel barco) {
+        StringBuilder texto = new StringBuilder();
+        if (barco.getVelocidad() != null) {
+            texto.append(String.format(Locale.ROOT, "Velocidad: %.1f nudos", barco.getVelocidad()));
+        }
+        if (barco.getRumbo() != null) {
+            if (!texto.isEmpty()) texto.append("  ");
+            texto.append(String.format(Locale.ROOT, "Rumbo: %.0f°", barco.getRumbo()));
+        }
+        return texto.isEmpty() ? null : texto.toString();
+    }
+
     // ---------- Seleccion en los dos sentidos ----------
 
     /**
@@ -259,6 +346,7 @@ public class NaviWaveController {
     private void seleccionarBarco(int mmsi, boolean avisarAlMapa) {
         mmsiSeleccionado = mmsi;
         marcarBloque(mmsi);
+        cargarTrayectoria(mmsi);
         if (avisarAlMapa) {
             if (mapaListo) ventanaMapa().call("seleccionar", mmsi, false);
         } else {
@@ -325,6 +413,7 @@ public class NaviWaveController {
     }
 
     private void cargarAudios() {
+        lblEstadoAudios.setText("Actualizando...");
         Task<String> tarea = new Task<>() {
             @Override
             protected String call() {
@@ -332,13 +421,17 @@ public class NaviWaveController {
             }
         };
         tarea.setOnSucceeded(e -> mostrarAudios(tarea.getValue()));
-        tarea.setOnFailed(e -> System.err.println("No se pudo cargar las grabaciones: " + tarea.getException()));
+        tarea.setOnFailed(e -> {
+            System.err.println("No se pudo cargar las grabaciones: " + tarea.getException());
+            lblEstadoAudios.setText("No se pudo cargar la lista.");
+        });
         iniciarHilo(tarea, "carga-audios");
     }
 
     private void mostrarAudios(String json) {
         if (json == null || json.isBlank()) {
             System.err.println("Sin respuesta del backend al pedir las grabaciones.");
+            lblEstadoAudios.setText("Sin respuesta del backend (revisa \"Conexion...\").");
             return;
         }
         List<AudioModel> audios;
@@ -346,8 +439,12 @@ public class NaviWaveController {
             audios = mapper.readValue(json, new TypeReference<List<AudioModel>>() {});
         } catch (JsonProcessingException ex) {
             System.err.println("JSON de audios invalido: " + ex.getMessage());
+            lblEstadoAudios.setText("Respuesta invalida del backend.");
             return;
         }
+        // Si no hay grabaciones nuevas la tabla se ve igual; este texto muestra que si se actualizo.
+        lblEstadoAudios.setText(audios.size() + " grabaciones - actualizado a las "
+                + LocalTime.now(ZONA).format(DateTimeFormatter.ofPattern("HH:mm:ss")));
         AudioModel previo = tablaAudios.getSelectionModel().getSelectedItem();
         Integer idPrevio = (previo == null) ? null : previo.getId();
 
@@ -495,7 +592,7 @@ public class NaviWaveController {
     }
 
     private String formatearFecha(Timestamp fecha) {
-        return (fecha == null) ? "?" : fecha.toLocalDateTime().format(FORMATO_FECHA);
+        return (fecha == null) ? "?" : FORMATO_FECHA.format(fecha.toInstant());
     }
 
     private void iniciarHilo(Task<?> tarea, String nombre) {
@@ -507,15 +604,60 @@ public class NaviWaveController {
     // ================= Escucha en vivo =================
 
     private void configurarAudioVivo() {
-        // El cliente avisa desde hilos de fondo; todo lo que toque la pantalla pasa por Platform.runLater.
-        audioVivo = new AudioVivoCliente(
-                URI.create(ConfiguracionServidor.wsBase() + "/ws/audio-vivo/oyente"),
-                estado -> Platform.runLater(() -> mostrarEstadoVivo(estado)),
-                nivel -> Platform.runLater(() -> barraNivel.setProgress(Math.min(1.0, nivel * 4))),
-                mensaje -> Platform.runLater(() -> lblEstadoVivo.setText(mensaje)));
-
-        audioVivo.setVolumen(sliderVolumen.getValue());
+        audioVivo = crearClienteAudioVivo();
         sliderVolumen.valueProperty().addListener((obs, anterior, nuevo) -> audioVivo.setVolumen(nuevo.doubleValue()));
+    }
+
+    /** Cliente apuntando a la direccion actual. Se vuelve a crear cuando se cambia la conexion. */
+    private AudioVivoCliente crearClienteAudioVivo() {
+        // El cliente avisa desde hilos de fondo; todo lo que toque la pantalla pasa por Platform.runLater.
+        // Los avisos de un cliente viejo (ya reemplazado) se ignoran para que no pisen el estado del nuevo.
+        AudioVivoCliente[] este = new AudioVivoCliente[1];
+        este[0] = new AudioVivoCliente(
+                URI.create(ConfiguracionServidor.wsBase() + "/ws/audio-vivo/oyente"),
+                estado -> Platform.runLater(() -> {
+                    if (este[0] == audioVivo) mostrarEstadoVivo(estado);
+                }),
+                nivel -> Platform.runLater(() -> {
+                    if (este[0] == audioVivo) barraNivel.setProgress(Math.min(1.0, nivel * 4));
+                }),
+                mensaje -> Platform.runLater(() -> {
+                    if (este[0] == audioVivo) lblEstadoVivo.setText(mensaje);
+                }));
+        este[0].setVolumen(sliderVolumen.getValue());
+        return este[0];
+    }
+
+    // ================= Conexion con el backend =================
+
+    @FXML
+    private void abrirConexion() {
+        String servidorAntes = ConfiguracionServidor.servidor();
+        String tokenAntes = ConfiguracionServidor.token();
+        if (!DialogoConexion.mostrar(btnConexion.getScene().getWindow())) return;
+        if (servidorAntes.equals(ConfiguracionServidor.servidor()) && tokenAntes.equals(ConfiguracionServidor.token())) {
+            return;   // se guardo lo mismo que ya habia
+        }
+
+        // Audio en vivo: el cliente guarda su direccion, asi que se cambia por uno nuevo
+        AudioVivoCliente anterior = audioVivo;
+        boolean estabaEscuchando = anterior.isActivo();
+        audioVivo = crearClienteAudioVivo();
+        if (estabaEscuchando) anterior.desconectar();
+        mostrarEstadoVivo(AudioVivoCliente.Estado.DESCONECTADO);
+        if (estabaEscuchando) audioVivo.conectar();
+
+        // Barcos y grabaciones del backend nuevo, sin esperar al siguiente refresco
+        // Lo que se mostraba era del backend anterior: se limpia lista, mapa y trayectoria
+        bloques.clear();
+        mmsiSeleccionado = null;
+        ultimoJson = "[]";
+        enviarBarcosAlMapa();
+        limpiarTrayectoria();
+        listaBarcos.getChildren().setAll(etiqueta("Conectando con " + ConfiguracionServidor.servidor() + "..."));
+        versionFiltro++;
+        iniciarCargaBarcos();
+        cargarAudios();
     }
 
     @FXML

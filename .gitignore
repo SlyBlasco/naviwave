@@ -8,9 +8,16 @@
 #IGNORAR BASE DE DATOS
 /naviwave.db
 
-/__pycache__
+__pycache__/
+*.pyc
 
 /naviwave.db-wal
 /naviwave.db-shm
 
-/.idea
+# Configuracion de IntelliJ (de cada quien, no del proyecto)
+.idea/
+
+# Configuracion local de la pantalla (direccion del backend y token)
+frontend/naviwave.properties
+
+respaldo_db_*/

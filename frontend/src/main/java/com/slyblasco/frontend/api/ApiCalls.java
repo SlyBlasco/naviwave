@@ -14,6 +14,11 @@ public class ApiCalls {
         return api.apiRequest(ConfiguracionServidor.httpBase() + "/api/barcos");
     }
 
+    /** Posiciones de las ultimas "horas" horas de un barco, de la mas vieja a la mas nueva. */
+    public String getJSONTrayectoria(int mmsi, int horas){
+        return api.apiRequest(ConfiguracionServidor.httpBase() + "/api/barcos/" + mmsi + "/trayectoria?horas=" + horas);
+    }
+
     public String getJSONAudios(){
         return api.apiRequest(ConfiguracionServidor.httpBase() + "/api/audios");
     }
