@@ -82,12 +82,12 @@
                                 </HBox>
                             </top>
                             <center>
-                                <TableView fx:id="tablaAudios">
+                                <TreeTableView fx:id="tablaAudios" showRoot="false">
                                     <columns>
-                                        <TableColumn fx:id="colFecha" prefWidth="170.0" text="Fecha" />
-                                        <TableColumn fx:id="colNombre" prefWidth="500.0" text="Archivo" />
+                                        <TreeTableColumn fx:id="colFecha" prefWidth="260.0" sortable="false" text="Dia / Hora" />
+                                        <TreeTableColumn fx:id="colNombre" prefWidth="500.0" sortable="false" text="Archivo" />
                                     </columns>
-                                </TableView>
+                                </TreeTableView>
                             </center>
                             <bottom>
                                 <VBox spacing="8.0">

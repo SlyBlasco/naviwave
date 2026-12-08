@@ -24,9 +24,10 @@ import javafx.scene.control.ProgressBar;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Slider;
 import javafx.scene.control.Tab;
-import javafx.scene.control.TableColumn;
-import javafx.scene.control.TableRow;
-import javafx.scene.control.TableView;
+import javafx.scene.control.TreeItem;
+import javafx.scene.control.TreeTableColumn;
+import javafx.scene.control.TreeTableRow;
+import javafx.scene.control.TreeTableView;
 import javafx.scene.layout.VBox;
 import javafx.scene.media.Media;
 import javafx.scene.media.MediaPlayer;
@@ -40,11 +41,17 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Timestamp;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
@@ -91,9 +98,13 @@ public class NaviWaveController {
 
     // ---- Pestana de grabaciones ----
     @FXML private Tab tab_grabaciones;
-    @FXML private TableView<AudioModel> tablaAudios;
-    @FXML private TableColumn<AudioModel, String> colFecha;
-    @FXML private TableColumn<AudioModel, String> colNombre;
+    // Las grabaciones se agrupan por dia: cada dia es una fila que se abre y adentro van sus grabaciones.
+    @FXML private TreeTableView<FilaAudio> tablaAudios;
+    @FXML private TreeTableColumn<FilaAudio, String> colFecha;
+    @FXML private TreeTableColumn<FilaAudio, String> colNombre;
+    // Dias que el usuario dejo abiertos; se respetan al actualizar la lista.
+    private final Set<LocalDate> diasAbiertos = new HashSet<>();
+    private boolean primeraCargaAudios = true;
     @FXML private Label lblEstadoAudios;   // junto al boton "Actualizar": cuando se cargo la lista o por que fallo
     @FXML private Label lblAudioActual;
     @FXML private Label lblTiempo;
@@ -324,7 +335,7 @@ public class NaviWaveController {
         return valor == null ? "?" : String.format(Locale.ROOT, "%.5f", valor);
     }
 
-    /** "Velocidad: 8.5 nudos  Rumbo: 123°", o null si el barco no ha mandado esos datos. */
+    /** "Velocidad: 8.5 nudos  Rumbo: 123Â°", o null si el barco no ha mandado esos datos. */
     private String movimiento(BarcoModel barco) {
         StringBuilder texto = new StringBuilder();
         if (barco.getVelocidad() != null) {
@@ -332,7 +343,7 @@ public class NaviWaveController {
         }
         if (barco.getRumbo() != null) {
             if (!texto.isEmpty()) texto.append("  ");
-            texto.append(String.format(Locale.ROOT, "Rumbo: %.0f°", barco.getRumbo()));
+            texto.append(String.format(Locale.ROOT, "Rumbo: %.0fÂ°", barco.getRumbo()));
         }
         return texto.isEmpty() ? null : texto.toString();
     }
@@ -375,17 +386,25 @@ public class NaviWaveController {
 
     private void configurarGrabaciones() {
         // Se usan lambdas para decirle a cada columna que texto mostrar de cada AudioModel.
-        colFecha.setCellValueFactory(c -> new SimpleStringProperty(formatearFecha(c.getValue().getFechaCreacion())));
-        colNombre.setCellValueFactory(c -> new SimpleStringProperty(c.getValue().getNombre()));
+        // Fila de dia: "viernes 05/12/2026 (12 grabaciones)". Fila de grabacion: la hora y el archivo.
+        colFecha.setCellValueFactory(c -> new SimpleStringProperty(c.getValue().getValue().textoFecha()));
+        colNombre.setCellValueFactory(c -> new SimpleStringProperty(c.getValue().getValue().textoNombre()));
         // La columna de nombre ocupa lo que sobre del ancho de la tabla
         colNombre.prefWidthProperty().bind(tablaAudios.widthProperty().subtract(colFecha.widthProperty()).subtract(20));
+        tablaAudios.setRoot(new TreeItem<>());
 
-        // Doble click en una fila = reproducir esa grabacion
+        // Doble click en una grabacion = reproducirla. Los dias van en negritas.
         tablaAudios.setRowFactory(tabla -> {
-            TableRow<AudioModel> fila = new TableRow<>();
+            TreeTableRow<FilaAudio> fila = new TreeTableRow<>() {
+                @Override
+                protected void updateItem(FilaAudio item, boolean vacia) {
+                    super.updateItem(item, vacia);
+                    setStyle(!vacia && item != null && item.esDia() ? "-fx-font-weight: bold;" : "");
+                }
+            };
             fila.setOnMouseClicked(e -> {
-                if (e.getClickCount() == 2 && !fila.isEmpty()) {
-                    reproducir(fila.getItem());
+                if (e.getClickCount() == 2 && !fila.isEmpty() && fila.getItem() != null && !fila.getItem().esDia()) {
+                    reproducir(fila.getItem().audio());
                 }
             });
             return fila;
@@ -445,27 +464,95 @@ public class NaviWaveController {
         // Si no hay grabaciones nuevas la tabla se ve igual; este texto muestra que si se actualizo.
         lblEstadoAudios.setText(audios.size() + " grabaciones - actualizado a las "
                 + LocalTime.now(ZONA).format(DateTimeFormatter.ofPattern("HH:mm:ss")));
-        AudioModel previo = tablaAudios.getSelectionModel().getSelectedItem();
+        AudioModel previo = audioSeleccionado();
         Integer idPrevio = (previo == null) ? null : previo.getId();
 
-        tablaAudios.getItems().setAll(audios);
+        // Mas recientes primero; las que no traen fecha quedan al final, en el grupo "Sin fecha".
+        audios.sort(Comparator.comparing(AudioModel::getFechaCreacion,
+                Comparator.nullsLast(Comparator.<Timestamp>reverseOrder())));
+        Map<LocalDate, List<AudioModel>> porDia = new LinkedHashMap<>();
+        for (AudioModel audio : audios) {
+            porDia.computeIfAbsent(diaDe(audio), d -> new ArrayList<>()).add(audio);
+        }
+
+        // La primera vez se abre solo el dia mas reciente; despues se respetan los que abrio el usuario.
+        if (primeraCargaAudios && !porDia.isEmpty()) {
+            diasAbiertos.add(porDia.keySet().iterator().next());
+            primeraCargaAudios = false;
+        }
+
+        TreeItem<FilaAudio> raiz = new TreeItem<>();
+        TreeItem<FilaAudio> itemPrevio = null;
+        for (Map.Entry<LocalDate, List<AudioModel>> grupo : porDia.entrySet()) {
+            LocalDate dia = grupo.getKey();
+            TreeItem<FilaAudio> itemDia = new TreeItem<>(FilaAudio.dia(dia, grupo.getValue().size()));
+            for (AudioModel audio : grupo.getValue()) {
+                TreeItem<FilaAudio> item = new TreeItem<>(FilaAudio.grabacion(audio));
+                itemDia.getChildren().add(item);
+                if (idPrevio != null && idPrevio.equals(audio.getId())) itemPrevio = item;
+            }
+            itemDia.setExpanded(diasAbiertos.contains(dia));
+            itemDia.expandedProperty().addListener((obs, antes, abierto) -> {
+                if (abierto) diasAbiertos.add(dia);
+                else diasAbiertos.remove(dia);
+            });
+            raiz.getChildren().add(itemDia);
+        }
+        tablaAudios.setRoot(raiz);
 
         // Se vuelve a seleccionar la misma grabacion si sigue en la lista
-        if (idPrevio != null) {
-            for (AudioModel audio : audios) {
-                if (idPrevio.equals(audio.getId())) {
-                    tablaAudios.getSelectionModel().select(audio);
-                    break;
-                }
-            }
+        if (itemPrevio != null) {
+            itemPrevio.getParent().setExpanded(true);
+            tablaAudios.getSelectionModel().select(itemPrevio);
         }
+    }
+
+    /** La grabacion seleccionada, o null si no hay nada seleccionado o lo seleccionado es un dia. */
+    private AudioModel audioSeleccionado() {
+        TreeItem<FilaAudio> item = tablaAudios.getSelectionModel().getSelectedItem();
+        return (item == null || item.getValue() == null) ? null : item.getValue().audio();
+    }
+
+    /** Dia (hora de Hermosillo) en que se grabo el audio; LocalDate.MIN si no trae fecha. */
+    private static LocalDate diaDe(AudioModel audio) {
+        Timestamp fecha = audio.getFechaCreacion();
+        return (fecha == null) ? LocalDate.MIN : fecha.toInstant().atZone(ZONA).toLocalDate();
+    }
+
+    private static final String[] DIAS_SEMANA = {"lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo"};
+    private static final DateTimeFormatter FORMATO_DIA = DateTimeFormatter.ofPattern("dd/MM/yyyy");
+    private static final DateTimeFormatter FORMATO_HORA = DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZONA);
+
+    /**
+     * Una fila de la tabla de grabaciones: o es un dia (audio == null) o es una grabacion.
+     */
+    private record FilaAudio(LocalDate dia, int cantidad, AudioModel audio) {
+        static FilaAudio dia(LocalDate dia, int cantidad) { return new FilaAudio(dia, cantidad, null); }
+        static FilaAudio grabacion(AudioModel audio) { return new FilaAudio(null, 0, audio); }
+
+        boolean esDia() { return audio == null; }
+
+        String textoFecha() {
+            if (esDia()) {
+                String cuenta = " (" + cantidad + (cantidad == 1 ? " grabacion)" : " grabaciones)");
+                if (dia.equals(LocalDate.MIN)) return "Sin fecha" + cuenta;
+                String nombre = dia.equals(LocalDate.now(ZONA)) ? "Hoy"
+                        : dia.equals(LocalDate.now(ZONA).minusDays(1)) ? "Ayer"
+                        : DIAS_SEMANA[dia.getDayOfWeek().getValue() - 1];
+                return nombre + " " + FORMATO_DIA.format(dia) + cuenta;
+            }
+            Timestamp fecha = audio.getFechaCreacion();
+            return (fecha == null) ? "-" : FORMATO_HORA.format(fecha.toInstant());
+        }
+
+        String textoNombre() { return esDia() ? "" : audio.getNombre(); }
     }
 
     // ---------- Reproductor ----------
 
     @FXML
     private void alternarReproduccion() {
-        AudioModel seleccionado = tablaAudios.getSelectionModel().getSelectedItem();
+        AudioModel seleccionado = audioSeleccionado();
         boolean mismoAudio = seleccionado == null || seleccionado.getId().equals(idCargado);
 
         if (reproductor != null && mismoAudio) {
