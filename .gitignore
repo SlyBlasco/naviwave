@@ -19,3 +19,5 @@ __pycache__/
 
 # Configuracion local de la pantalla (direccion del backend y token)
 frontend/naviwave.properties
+
+respaldo_db_*/

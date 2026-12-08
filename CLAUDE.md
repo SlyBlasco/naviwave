@@ -56,7 +56,9 @@ RTL-SDR (USB) --> main.py --> naviwave.db <-- backend (Spring Boot :8080) <-- fr
 - **Máquina de estados VOZ / TAIL / AIS:**
   - Escucha voz en 156.800 MHz con `SAMPLE_RATE=256k` y bloques de 16384 muestras.
   - Tras `SEGUNDOS_SILENCIO_PARA_AIS=11.2` s sin señal, salta a AIS durante `SEGUNDOS_EN_AIS=3.2` s.
-  - El squelch es adaptativo (`SquelchAdaptativo`).
+  - **Demodulador de voz (`ProcesadorNaviWave`):** el dongle se sintoniza `DESPLAZAMIENTO_VOZ_HZ` (64 kHz = fs/4) **por debajo** del canal y se mezcla digitalmente, para que la espiga DC quede fuera. Filtro de canal ±8 kHz, ÷4 a 64 kHz, discriminador, ×3/4 a 48 kHz, de-énfasis de 750 µs, pasabanda de 300 a 3000 Hz y **ganancia fija**. Todo guarda estado entre bloques. `procesar()` devuelve `(audio, potencia_del_canal_dB)`. Antes se restaba el promedio de cada bloque y se normalizaba al máximo, y la voz salía entrecortada.
+  - El squelch es adaptativo (`SquelchAdaptativo`), con la potencia **dentro del canal** y con histéresis: abre a piso+8 dB y cierra a piso+4. En la cola (TAIL) se manda silencio, no ruido.
+  - **`LectorSDR`:** lee el USB en su propio hilo (`read_samples_async`) y pasa los bloques por una cola. `sintonizar(frec, ganancia)` cambia la frecuencia sin detener la lectura. Si se pierde el USB lanza `SDRPerdido`, y `main()` vuelve a abrir el dongle.
   - `GrabadorFondo` guarda los WAV en `grabaciones/`.
 - **AIS de doble canal:** sintoniza `FRECUENCIA_AIS_CENTRO` = 162.000 MHz y mezcla digitalmente ±25 kHz para tener los canales A (161.975) y B (162.025) a la vez. Lo hace `ProcesadorAISDual`, que usa dos `ProcesadorAIS(sr, audio_sr, canal)`.
 - **Decodificador (`ProcesadorAIS`):**

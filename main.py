@@ -36,8 +36,11 @@ FRECUENCIA_AIS_A    = 161_975_000   # canal AIS 1 (A)
 FRECUENCIA_AIS_B    = 162_025_000   # canal AIS 2 (B)
 FRECUENCIA_AIS_CENTRO = (FRECUENCIA_AIS_A + FRECUENCIA_AIS_B) // 2   # 162.000 MHz: se escuchan A y B a la vez
 SAMPLE_RATE         = 256_000
-GANANCIA            = 12
+GANANCIA            = 15
 AUDIO_RATE          = 48_000
+# Para la voz, el RTL-SDR se sintoniza 64 kHz (fs/4) POR DEBAJO del canal y el canal se baja a
+# 0 Hz digitalmente: la espiga DC del dongle queda fuera del canal (ver ProcesadorNaviWave).
+DESPLAZAMIENTO_VOZ_HZ = SAMPLE_RATE // 4
 
 # --- REPARTO DE TIEMPO ENTRE VOZ Y AIS (un solo receptor: se turnan) ---
 BLOQUE_MUESTRAS            = 16384                          # muestras que se leen en cada vuelta
@@ -96,7 +99,7 @@ def abrir_sdr():
 
     sdr = RtlSdr(device_index=RTL_DEVICE_INDEX)
     sdr.sample_rate = SAMPLE_RATE
-    sdr.center_freq = FRECUENCIA_CENTRAL
+    sdr.center_freq = FRECUENCIA_CENTRAL - DESPLAZAMIENTO_VOZ_HZ
     configurar_ganancia(sdr, GANANCIA)
     print(f"[RTL] Usando dispositivo {RTL_DEVICE_INDEX}: {dispositivos[RTL_DEVICE_INDEX][1]}")
     return sdr
@@ -220,6 +223,95 @@ class EmisorAudioVivo:
                 time.sleep(self._REINTENTO_SEGUNDOS)
 
 
+class SDRPerdido(Exception):
+    """El RTL-SDR dejo de entregar muestras (se desconecto o fallo el USB)."""
+
+
+class LectorSDR:
+    """
+    Lee el RTL-SDR en su propio hilo, con lectura asincrona de librtlsdr (varios buffers USB
+    en vuelo), y entrega los bloques por una cola.
+
+    Antes se leia con read_samples() dentro del ciclo principal: mientras se procesaba el
+    bloque o se esperaba a la bocina, nadie leia el USB y esas muestras se perdian. El audio
+    salia con huecos y la bocina se quedaba sin datos (entrecortado).
+    """
+
+    _MAX_BLOQUES_EN_COLA = 64     # ~4 s; si el ciclo principal se atrasa mas, se tira lo mas viejo
+    _BLOQUES_TRAS_SINTONIZAR = 2  # bloques que se descartan mientras el sintonizador se asienta
+
+    def __init__(self, sdr, bloque):
+        self.sdr = sdr
+        self.bloque = bloque
+        self.cola = queue.Queue(maxsize=self._MAX_BLOQUES_EN_COLA)
+        self.perdidos = 0             # bloques tirados por cola llena
+        self._error = None
+        self._descartar = 0
+        self._cerrando = False
+        self._candado = threading.Lock()
+        self.hilo = threading.Thread(target=self._trabajador, name="lector-sdr", daemon=True)
+        self.hilo.start()
+
+    def _trabajador(self):
+        try:
+            self.sdr.read_samples_async(self._al_recibir, self.bloque)
+            if not self._cerrando:
+                self._error = SDRPerdido("la lectura del RTL-SDR termino sola")
+        except Exception as e:
+            self._error = SDRPerdido(str(e))
+        self._poner(None)   # despierta a leer()
+
+    def _al_recibir(self, muestras, _contexto):
+        # Con el candado: un bloque de la frecuencia anterior no se puede colar despues de
+        # que sintonizar() vacio la cola.
+        with self._candado:
+            if self._descartar > 0:
+                self._descartar -= 1
+                return
+            self._poner(np.asarray(muestras, dtype=np.complex64))
+
+    def _poner(self, elemento):
+        try:
+            self.cola.put_nowait(elemento)
+        except queue.Full:
+            try:
+                self.cola.get_nowait()
+                self.perdidos += 1
+            except queue.Empty:
+                pass
+            self.cola.put_nowait(elemento)
+
+    def leer(self, timeout=3.0):
+        """Siguiente bloque de muestras IQ. Lanza SDRPerdido si el dongle ya no responde."""
+        try:
+            bloque = self.cola.get(timeout=timeout)
+        except queue.Empty:
+            raise SDRPerdido(f"el RTL-SDR no entrego muestras en {timeout:.0f} s")
+        if bloque is None:
+            raise self._error or SDRPerdido("lector cerrado")
+        return bloque
+
+    def sintonizar(self, frecuencia, ganancia):
+        """Cambia frecuencia y ganancia sin parar la lectura y descarta lo que ya estaba en cola."""
+        self.sdr.center_freq = frecuencia
+        configurar_ganancia(self.sdr, ganancia)
+        with self._candado:
+            while True:
+                try:
+                    self.cola.get_nowait()
+                except queue.Empty:
+                    break
+            self._descartar = self._BLOQUES_TRAS_SINTONIZAR
+
+    def cerrar(self):
+        self._cerrando = True
+        try:
+            self.sdr.cancel_read_async()
+        except Exception:
+            pass
+        self.hilo.join(timeout=3)
+
+
 class GrabadorFondo:
     def __init__(self, sample_rate):
         self.sr = sample_rate
@@ -266,16 +358,27 @@ class GrabadorFondo:
 
 
 class SquelchAdaptativo:
-    def __init__(self, margen_db, piso_inicial=-45.0):
+    """Squelch con piso de ruido que se adapta y con histeresis: abre a piso + margen_db y,
+    ya abierto, solo cierra si baja de piso + margen_cierre_db. Sin histeresis, una senal
+    que ronda el umbral abre y cierra cada bloque (64 ms) y la voz sale entrecortada.
+    La potencia es la de DENTRO del canal (ProcesadorNaviWave), no la de toda la banda."""
+
+    def __init__(self, margen_db, margen_cierre_db=None, piso_inicial=None):
         self.piso_ruido = piso_inicial
         self.margen = margen_db
-        self.alpha_bajada = 0.1    
-        self.alpha_subida = 0.01   
-        self.alpha_bloqueo = 0.001 
+        self.margen_cierre = margen_db / 2 if margen_cierre_db is None else margen_cierre_db
+        self.abierto = False
+        self.alpha_bajada = 0.1
+        self.alpha_subida = 0.01
+        self.alpha_bloqueo = 0.001
 
     def evaluar(self, pwr_actual):
-        umbral_disparo = self.piso_ruido + self.margen
+        if self.piso_ruido is None:          # primer bloque: se toma como piso
+            self.piso_ruido = pwr_actual
+        margen = self.margen_cierre if self.abierto else self.margen
+        umbral_disparo = self.piso_ruido + margen
         senal_activa = pwr_actual > umbral_disparo
+        self.abierto = senal_activa
 
         if not senal_activa:
             if pwr_actual < self.piso_ruido:
@@ -289,29 +392,92 @@ class SquelchAdaptativo:
 
 
 class ProcesadorNaviWave:
+    """
+    Demodulador FM de voz (VHF marino / radio de dos vias) con estado entre bloques.
+
+    Cadena: mezclador fs/4 -> filtro de canal +-8 kHz -> /4 (64 kHz) -> discriminador
+    -> remuestreo x3/4 (48 kHz) -> de-enfasis 750 us -> pasabanda 300-3000 Hz -> ganancia fija.
+
+    - El RTL-SDR se sintoniza DESPLAZAMIENTO_VOZ_HZ por debajo del canal: asi la espiga DC del
+      dongle queda fuera del canal. (Antes se sintonizaba encima y se restaba el promedio de
+      cada bloque, lo que borraba la portadora en las pausas de la voz y salia puro ruido.)
+    - Todos los filtros guardan su estado: no hay chasquidos cada 64 ms en los bordes del bloque.
+    - Ganancia FIJA: antes cada bloque se normalizaba a su maximo y el volumen "bombeaba".
+    - De-enfasis de 750 us (radio de dos vias), no 75 us (FM comercial).
+    - El pasabanda quita el tono subaudible CTCSS (< 250 Hz) y el desvio de frecuencia del dongle.
+
+    procesar() devuelve (audio float32 a audio_sr, potencia del canal en dB).
+    """
+
+    _DECIMACION = 4                  # 256 kHz -> 64 kHz despues del filtro de canal
+    _DESVIACION_REFERENCIA_HZ = 3000 # voz tipica: esta desviacion sale con amplitud NIVEL_AUDIO
+    _NIVEL_AUDIO = 0.4
+
     def __init__(self, sr, audio_sr):
-        self.sr      = sr
+        self.sr = sr
         self.audio_sr = audio_sr
-        self.b_chan, self.a_chan = signal.butter(4, 12500 / (sr / 2), btype='low')
-        self.zi_chan = signal.lfilter_zi(self.b_chan, self.a_chan)
-        tau = 75e-6
-        alpha = 1.0 / (1.0 + tau * audio_sr)
-        self.b_deemph = [alpha]
-        self.a_deemph = [1.0, -(1.0 - alpha)]
-        self.zi_deemph = signal.lfilter_zi(self.b_deemph, self.a_deemph)
+        fs_canal = sr // self._DECIMACION                      # 64 kHz
+        if fs_canal * 3 // 4 != audio_sr or DESPLAZAMIENTO_VOZ_HZ * 4 != sr:
+            raise ValueError("ProcesadorNaviWave espera sr=256 kHz, audio 48 kHz y desplazamiento fs/4")
+
+        # Mezclador de fs/4: e^{-j*pi*n/2} = 1, -j, -1, j. Con bloques multiplos de 4 la fase
+        # queda continua sin llevar cuenta.
+        self._mezclador = np.array([1, -1j, -1, 1j], dtype=np.complex64)
+
+        # Filtro de canal (+-8 kHz: 5 kHz de desviacion + 3 kHz de voz) y antialias para /4
+        self._b_canal = signal.firwin(129, 8000, fs=sr)
+        self._zi_canal = np.zeros(len(self._b_canal) - 1, dtype=np.complex128)
+        self._ultima_iq = None
+
+        # Remuestreo 64 kHz -> 48 kHz con estado: x3, FIR a 192 kHz, /4
+        self._b_rs = signal.firwin(96, 6000, fs=fs_canal * 3) * 3
+        self._zi_rs = np.zeros(len(self._b_rs) - 1)
+        self._fase_rs = 0
+
+        # De-enfasis 750 us, con ganancia 1 a 1 kHz
+        alpha = 1.0 / (1.0 + 750e-6 * audio_sr)
+        b_de, a_de = [alpha], [1.0, -(1.0 - alpha)]
+        _, h = signal.freqz(b_de, a_de, worN=[1000], fs=audio_sr)
+        self._b_de, self._a_de = np.array(b_de) / abs(h[0]), a_de
+        self._zi_de = np.zeros(1)
+
+        # Pasabanda de voz 300-3000 Hz
+        self._sos_voz = signal.butter(4, [300, 3000], btype='bandpass', fs=audio_sr, output='sos')
+        self._zi_voz = np.zeros((self._sos_voz.shape[0], 2))
+
+        # rad/muestra a 64 kHz -> audio
+        self._ganancia = self._NIVEL_AUDIO / (2 * np.pi * self._DESVIACION_REFERENCIA_HZ / fs_canal)
 
     def procesar(self, muestras):
-        muestras -= np.mean(muestras)
-        muestras, self.zi_chan = signal.lfilter(self.b_chan, self.a_chan, muestras, zi=self.zi_chan)
-        audio = np.angle(muestras[1:] * np.conj(muestras[:-1]))
-        audio_resampled = signal.resample_poly(audio, self.audio_sr, self.sr)
-        audio_final, self.zi_deemph = signal.lfilter(
-            self.b_deemph, self.a_deemph, audio_resampled, zi=self.zi_deemph
-        )
-        limite = np.max(np.abs(audio_final))
-        if limite > 0:
-            audio_final /= limite
-        return audio_final.astype(np.float32) * 0.4
+        n = len(muestras)
+        if n % 4:
+            raise ValueError("el bloque debe ser multiplo de 4 muestras")
+
+        # 1. Canal a 0 Hz, filtro de canal y decimacion a 64 kHz
+        canal = muestras * np.tile(self._mezclador, n // 4)
+        canal, self._zi_canal = signal.lfilter(self._b_canal, [1.0], canal, zi=self._zi_canal)
+        canal = canal[::self._DECIMACION]
+        potencia_db = float(10 * np.log10(np.mean(np.abs(canal) ** 2) + 1e-12))
+
+        # 2. Discriminador FM (con la ultima muestra del bloque anterior)
+        if self._ultima_iq is None:
+            self._ultima_iq = canal[:1]
+        cont = np.concatenate([self._ultima_iq, canal])
+        self._ultima_iq = canal[-1:]
+        fm = np.angle(cont[1:] * np.conj(cont[:-1]))
+
+        # 3. 64 kHz -> 48 kHz
+        subido = np.zeros(len(fm) * 3)
+        subido[::3] = fm
+        filtrado, self._zi_rs = signal.lfilter(self._b_rs, [1.0], subido, zi=self._zi_rs)
+        audio = filtrado[self._fase_rs::4]
+        self._fase_rs = (self._fase_rs - len(subido)) % 4
+
+        # 4. De-enfasis, banda de voz y ganancia fija
+        audio, self._zi_de = signal.lfilter(self._b_de, self._a_de, audio, zi=self._zi_de)
+        audio, self._zi_voz = signal.sosfilt(self._sos_voz, audio, zi=self._zi_voz)
+        audio = np.clip(audio * self._ganancia, -1.0, 1.0)
+        return audio.astype(np.float32), potencia_db
 
 
 class ProcesadorAIS:
@@ -676,21 +842,25 @@ class ProcesadorAISDual:
 
 
 def main():
-    print(f"--- NaviWave corriendo en {FRECUENCIA_CENTRAL/1e6} MHz ---")
+    print(f"--- NaviWave corriendo en {FRECUENCIA_CENTRAL/1e6:.3f} MHz ---")
     sdr = None
+    lector = None
     try:
         sdr = abrir_sdr()
+        lector = LectorSDR(sdr, BLOQUE_MUESTRAS)
 
         proc      = ProcesadorNaviWave(SAMPLE_RATE, AUDIO_RATE)
-        squelch   = SquelchAdaptativo(margen_db=8)
+        squelch   = SquelchAdaptativo(margen_db=8, margen_cierre_db=4)
         grabador  = GrabadorFondo(AUDIO_RATE)
         proc_ais  = ProcesadorAISDual(SAMPLE_RATE, AUDIO_RATE)
         db_gestor = GestorBaseDatos()        # crea / actualiza las tablas una sola vez
         emisor    = EmisorAudioVivo(URL_EMISOR_AUDIO)
 
+        silencio = np.zeros(BLOQUE_MUESTRAS * AUDIO_RATE // SAMPLE_RATE, dtype=np.float32)
+
         grabando             = False
         bloques_silencio     = 0
-        BLOQUES_PARA_CORTAR  = 20
+        BLOQUES_PARA_CORTAR  = 20            # 1.28 s sin senal: se cierra la grabacion
         bloques_silencio_total    = 0
         BLOQUES_PARA_CAMBIAR_AIS  = round(SEGUNDOS_SILENCIO_PARA_AIS / SEGUNDOS_POR_BLOQUE)
 
@@ -699,123 +869,133 @@ def main():
 
         bloques_voz              = 0
         BLOQUES_PARA_CAMBIAR_VOZ = round(SEGUNDOS_EN_AIS / SEGUNDOS_POR_BLOQUE)
+        perdidos_avisados        = 0
 
         ESTADO_ACTUAL = "VOZ"
 
-        with sd.OutputStream(samplerate=AUDIO_RATE, channels=1, dtype='float32') as stream:
+        # latency='high': colchon de ~0.2 s en la bocina para que un retraso del ciclo no la deje sin datos
+        with sd.OutputStream(samplerate=AUDIO_RATE, channels=1, dtype='float32', latency='high') as stream:
             while True:
+                try:
+                    # ── ESTADO VOZ ────────────────────────────────────────
+                    while ESTADO_ACTUAL == "VOZ":
+                        raw_samples = lector.leer()
 
-                # ── ESTADO VOZ ────────────────────────────────────────
-                while ESTADO_ACTUAL == "VOZ":
-                    try:
-                        raw_samples = sdr.read_samples(16384)
-                    except Exception as e:
-                        # Errores del USB (dispositivo desconectado o bloqueado)
-                        err_str = str(e).upper()
-                        if 'LIBUSB_ERROR' in err_str or 'PIPE' in err_str or 'USB' in err_str:
-                            print(f"\n[⚠️ WARNING] Se perdio el RTL-SDR USB. Reintentando... ({e})")
-                            try:
-                                sdr.close()
-                            except Exception:
-                                pass
-                            sdr = None
-                            while sdr is None:
-                                time.sleep(2)
-                                try:
-                                    sdr = abrir_sdr()
-                                except Exception as e2:
-                                    print(f"[⚠️ WARNING] No se pudo reabrir el RTL-SDR: {e2}")
-                            continue
-                        else:
-                            raise
+                        # Se procesa SIEMPRE (aunque no haya senal) para que los filtros sigan
+                        # continuos y para medir la potencia dentro del canal.
+                        audio_output, pwr = proc.procesar(raw_samples)
+                        activa, piso, umbral = squelch.evaluar(pwr)
 
-                    pwr = float(10 * np.log10(np.mean(np.abs(raw_samples)**2) + 1e-12))
-                    activa, piso, umbral = squelch.evaluar(pwr)
+                        if bloques_arranque < BLOQUES_ARRANQUE:
+                            bloques_arranque += 1
+                            activa = False
 
-                    if bloques_arranque < BLOQUES_ARRANQUE:
-                        bloques_arranque += 1
-                        activa = False
-
-                    if activa:
-                        bloques_silencio = 0
-                        bloques_silencio_total = 0
-                        if not grabando:
-                            grabador.iniciar(FRECUENCIA_CENTRAL)
-                            grabando = True
-                        audio_output = proc.procesar(raw_samples)
-                        stream.write(audio_output.reshape(-1, 1))
-                        grabador.grabar(audio_output)
-                        emisor.enviar(audio_output)
-                        print(f"\r[VOZ 🟢] Pwr: {pwr:>6.1f} | Piso: {piso:>6.1f} | Umbral: {umbral:>6.1f}  ", end="")
-                    else:
-                        if grabando:
-                            bloques_silencio += 1
-                            audio_output = proc.procesar(raw_samples)
+                        if activa:
+                            bloques_silencio = 0
+                            bloques_silencio_total = 0
+                            if not grabando:
+                                grabador.iniciar(FRECUENCIA_CENTRAL)
+                                grabando = True
                             stream.write(audio_output.reshape(-1, 1))
+                            grabador.grabar(audio_output)
                             emisor.enviar(audio_output)
+                            print(f"\r[VOZ 🟢] Pwr: {pwr:>6.1f} | Piso: {piso:>6.1f} | Umbral: {umbral:>6.1f}  ", end="")
+                        elif grabando:
+                            # Cola: se espera un poco por si la conversacion sigue. Se manda silencio,
+                            # no el ruido del canal sin portadora.
+                            bloques_silencio += 1
+                            stream.write(silencio.reshape(-1, 1))
+                            grabador.grabar(silencio)
+                            emisor.enviar(silencio)
                             print(f"\r[TAIL 🟡] Esperando... {bloques_silencio}/{BLOQUES_PARA_CORTAR}        ", end="")
                             if bloques_silencio >= BLOQUES_PARA_CORTAR:
                                 grabador.detener()
                                 grabando = False
                         else:
-                            stream.write(np.zeros((3072, 1), dtype='float32'))
+                            stream.write(silencio.reshape(-1, 1))
                             bloques_silencio_total += 1
                             print(f"\r[--- ⚪] Pwr: {pwr:>6.1f} | Piso: {piso:>6.1f} | Umbral: {umbral:>6.1f}  ", end="")
 
-                    if bloques_silencio_total >= BLOQUES_PARA_CAMBIAR_AIS and not activa:
-                        ESTADO_ACTUAL = "SALTANDO_AIS"
-                        break
+                        if lector.perdidos > perdidos_avisados:
+                            print(f"\n[⚠️ WARNING] El procesamiento se atraso: {lector.perdidos - perdidos_avisados} bloques tirados")
+                            perdidos_avisados = lector.perdidos
 
-                # ── TRANSICIÓN → AIS ──────────────────────────────────
-                if ESTADO_ACTUAL == "SALTANDO_AIS":
-                    sdr.center_freq = FRECUENCIA_AIS_CENTRO
-                    configurar_ganancia(sdr, 'auto')
-                    for _ in range(3):
-                        sdr.read_samples(16384)      # flush del buffer del SDR
-                    proc_ais = ProcesadorAISDual(SAMPLE_RATE, AUDIO_RATE)   # estado limpio
-                    ESTADO_ACTUAL = "AIS"
-                    print("\n[🔁 CAMBIO] AIS activo: canales A (161.975) y B (162.025)")
+                        if bloques_silencio_total >= BLOQUES_PARA_CAMBIAR_AIS and not activa:
+                            ESTADO_ACTUAL = "SALTANDO_AIS"
+                            break
 
-                # ── ESTADO AIS ────────────────────────────────────────
-                while ESTADO_ACTUAL == "AIS":
-                    stream.write(np.zeros((3072, 1), dtype='float32'))
-                    raw_samples = sdr.read_samples(16384)
+                    # ── TRANSICIÓN → AIS ──────────────────────────────────
+                    if ESTADO_ACTUAL == "SALTANDO_AIS":
+                        lector.sintonizar(FRECUENCIA_AIS_CENTRO, 'auto')
+                        proc_ais = ProcesadorAISDual(SAMPLE_RATE, AUDIO_RATE)   # estado limpio
+                        ESTADO_ACTUAL = "AIS"
+                        print("\n[🔁 CAMBIO] AIS activo: canales A (161.975) y B (162.025)")
 
-                    lista_mensajes = proc_ais.procesar(raw_samples)
+                    # ── ESTADO AIS ────────────────────────────────────────
+                    while ESTADO_ACTUAL == "AIS":
+                        raw_samples = lector.leer()
+                        stream.write(silencio.reshape(-1, 1))
 
-                    for mensaje in lista_mensajes:
-                        print(f"\n[RAW ] {mensaje.decode('ascii', errors='replace')}")
+                        lista_mensajes = proc_ais.procesar(raw_samples)
+
+                        for mensaje in lista_mensajes:
+                            print(f"\n[RAW ] {mensaje.decode('ascii', errors='replace')}")
+                            try:
+                                datos = extraer_datos_barco(decode(mensaje))
+
+                                if len(str(datos["mmsi"])) == 9:
+                                    db_gestor.saveBarcos(datos)
+
+                                partes = [f"tipo={datos['tipo']}", f"MMSI={datos['mmsi']}"]
+                                if datos["lat"] is not None: partes.append(f"Lat={datos['lat']:.4f} Lon={datos['lon']:.4f}")
+                                if datos["nombre"]: partes.append(f"Nombre={datos['nombre']}")
+                                if datos["velocidad"] is not None: partes.append(f"SOG={datos['velocidad']}kn")
+                                if datos["rumbo"] is not None: partes.append(f"COG={datos['rumbo']}")
+                                if datos["tipo_barco"] is not None: partes.append(f"TipoBarco={datos['tipo_barco']}")
+
+                                print(f"[DECO] {' | '.join(partes)}")
+
+                            except Exception as e:
+                                print(f"[ERR BARCO] {type(e).__name__}: {e}")
+
+                        bloques_voz += 1
+                        if bloques_voz >= BLOQUES_PARA_CAMBIAR_VOZ:
+                            ESTADO_ACTUAL = "VOZ"
+                            break
+
+                    # Regreso a VOZ
+                    lector.sintonizar(FRECUENCIA_CENTRAL - DESPLAZAMIENTO_VOZ_HZ, GANANCIA)
+                    proc = ProcesadorNaviWave(SAMPLE_RATE, AUDIO_RATE)   # filtros limpios
+                    print("\n[🔁 CAMBIO] Frecuencia de voz activa")
+
+                except SDRPerdido as e:
+                    # Errores del USB (dispositivo desconectado o bloqueado): se vuelve a abrir
+                    print(f"\n[⚠️ WARNING] Se perdio el RTL-SDR USB. Reintentando... ({e})")
+                    if grabando:
+                        grabador.detener()
+                        grabando = False
+                    lector.cerrar()
+                    try:
+                        sdr.close()
+                    except Exception:
+                        pass
+                    sdr = None
+                    while sdr is None:
+                        time.sleep(2)
                         try:
-                            datos = extraer_datos_barco(decode(mensaje))
-
-                            if len(str(datos["mmsi"])) == 9:
-                                db_gestor.saveBarcos(datos)
-
-                            partes = [f"tipo={datos['tipo']}", f"MMSI={datos['mmsi']}"]
-                            if datos["lat"] is not None: partes.append(f"Lat={datos['lat']:.4f} Lon={datos['lon']:.4f}")
-                            if datos["nombre"]: partes.append(f"Nombre={datos['nombre']}")
-                            if datos["velocidad"] is not None: partes.append(f"SOG={datos['velocidad']}kn")
-                            if datos["rumbo"] is not None: partes.append(f"COG={datos['rumbo']}")
-                            if datos["tipo_barco"] is not None: partes.append(f"TipoBarco={datos['tipo_barco']}")
-
-                            print(f"[DECO] {' | '.join(partes)}")
-
-                        except Exception as e:
-                            print(f"[ERR BARCO] {type(e).__name__}: {e}")
-
-                    bloques_voz += 1
-                    if bloques_voz >= BLOQUES_PARA_CAMBIAR_VOZ:
-                        ESTADO_ACTUAL = "VOZ"
-                        break
+                            sdr = abrir_sdr()
+                        except Exception as e2:
+                            print(f"[⚠️ WARNING] No se pudo reabrir el RTL-SDR: {e2}")
+                    lector = LectorSDR(sdr, BLOQUE_MUESTRAS)
+                    proc = ProcesadorNaviWave(SAMPLE_RATE, AUDIO_RATE)
+                    perdidos_avisados = 0
+                    ESTADO_ACTUAL = "VOZ"
 
                 # Reset de contadores al volver a VOZ
                 bloques_arranque       = 0
                 bloques_voz            = 0
                 bloques_silencio       = 0
                 bloques_silencio_total = 0
-                sdr.center_freq        = FRECUENCIA_CENTRAL
-                configurar_ganancia(sdr, GANANCIA)
-                print("\n[🔁 CAMBIO] Frecuencia de voz activa")
 
     except KeyboardInterrupt:
         print("\n\n[INFO] Detenido por el usuario.")
@@ -826,8 +1006,13 @@ def main():
     finally:
         if 'emisor' in locals():
             emisor.cerrar()
+        if lector:
+            lector.cerrar()
         if sdr:
-            sdr.close()
+            try:
+                sdr.close()
+            except Exception:
+                pass
             print("[OK] SDR cerrado correctamente.")
 
 

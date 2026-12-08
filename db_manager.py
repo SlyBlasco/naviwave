@@ -23,6 +23,30 @@ COLUMNAS_NUEVAS_BARCOS = [
 def ahora_local():
     return datetime.now(ZONA_HORARIA)
 
+
+def _corregir_fechas_audios_utc(cursor):
+    """Las primeras grabaciones guardaron fecha_creacion en UTC (DEFAULT CURRENT_TIMESTAMP),
+    7 h adelantada. El nombre del archivo trae la hora local real en que empezo
+    ("NaviWave_156.800MHz_20260717_230922.wav"): si la fecha guardada esta ~7 h despues
+    de esa hora, se pasa de UTC a hora local. Las que ya estan bien no se tocan."""
+    filas = cursor.execute("SELECT id, nombre, fecha_creacion FROM audios").fetchall()
+    corregidas = 0
+    for id_audio, nombre, fecha in filas:
+        try:
+            partes = nombre.split("_")
+            inicio = datetime.strptime(partes[2] + "_" + partes[3][:6], "%Y%m%d_%H%M%S")
+            guardada = datetime.strptime(str(fecha)[:19], "%Y-%m-%d %H:%M:%S")
+        except (IndexError, ValueError):
+            continue   # nombre o fecha con otro formato: se deja como esta
+        desfase_horas = (guardada - inicio).total_seconds() / 3600
+        if 6.5 <= desfase_horas <= 7.5:
+            local = guardada.replace(tzinfo=ZoneInfo("UTC")).astimezone(ZONA_HORARIA)
+            cursor.execute("UPDATE audios SET fecha_creacion = ? WHERE id = ?",
+                           (local.strftime("%Y-%m-%d %H:%M:%S"), id_audio))
+            corregidas += 1
+    if corregidas:
+        print(f"[DB] {corregidas} grabaciones con fecha en UTC pasadas a hora local.")
+
 class GestorBaseDatos:
     def __init__(self):
         self.connection = sqlite3.connect(DB_PATH)
@@ -82,6 +106,8 @@ class GestorBaseDatos:
                     UPDATE barcos SET lat = NULL, lon = NULL
                     WHERE lat IS NOT NULL AND (lat > 90 OR lat < -90 OR lon > 180 OR lon < -180 OR (lat = 0 AND lon = 0))
                 """)
+
+                _corregir_fechas_audios_utc(cursor)
 
                 # El historial se conserva DIAS_HISTORIAL dias
                 limite = (ahora_local() - timedelta(days=DIAS_HISTORIAL)).strftime("%Y-%m-%d %H:%M:%S")
